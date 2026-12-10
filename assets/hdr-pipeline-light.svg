@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 228" width="100%" role="img" aria-label="Screenshots Unchained pipeline on native HDR displays">
+  <defs>
+    <style>
+      .track-title { font: 600 11.5px/1.2 system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; letter-spacing: 0.04em; fill: #57606a; }
+      .node-title { font: 600 13px/1.2 system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1f2328; }
+      .node-sub { font: 400 11px/1.2 system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #57606a; }
+      .tag-green { font: 600 10.5px/1.2 system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1a7f37; }
+    </style>
+    <marker id="arr-n" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arr-g" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1a7f37"/>
+    </marker>
+  </defs>
+
+  <rect x="12" y="12" width="896" height="204" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.2"/>
+  <text x="28" y="34" class="track-title">NATIVE HDR DISPLAY · PASSTHROUGH AND SCREENSHOT CAPTURE</text>
+  <rect x="28" y="52" width="172" height="66" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1.4"/>
+  <text x="114" y="79" text-anchor="middle" class="node-title">Native HDR Display</text>
+  <text x="114" y="98" text-anchor="middle" class="node-sub">EDID Peak Detected</text>
+  <line x1="200" y1="85" x2="218" y2="85" stroke="#8c959f" stroke-width="1.7" marker-end="url(#arr-n)"/>
+  <rect x="220" y="52" width="148" height="66" rx="8" fill="#fffaf0" stroke="#bf8700" stroke-width="1.4"/>
+  <rect x="220" y="62" width="3.5" height="46" rx="1.75" fill="#9a6700"/>
+  <text x="294" y="79" text-anchor="middle" class="node-title">Game Renders HDR</text>
+  <text x="294" y="98" text-anchor="middle" class="node-sub">HDR10 PQ / scRGB</text>
+  <line x1="368" y1="85" x2="386" y2="85" stroke="#8c959f" stroke-width="1.7" marker-end="url(#arr-n)"/>
+  <rect x="388" y="52" width="144" height="66" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1.4"/>
+  <text x="460" y="79" text-anchor="middle" class="node-title">ReShade Shaders</text>
+  <text x="460" y="98" text-anchor="middle" class="node-sub">Processed in HDR</text>
+  <line x1="532" y1="85" x2="548" y2="85" stroke="#8c959f" stroke-width="1.7"/>
+  <line x1="548" y1="85" x2="568" y2="85" stroke="#1a7f37" stroke-width="1.7" marker-end="url(#arr-g)"/>
+  <path d="M 548 85 L 548 167 Q 548 175 556 175 L 568 175" fill="none" stroke="#8c959f" stroke-width="1.7" marker-end="url(#arr-n)"/>
+  <circle cx="548" cy="85" r="3" fill="#8c959f"/>
+  <rect x="570" y="52" width="322" height="66" rx="8" fill="#f0fbf3" stroke="#1a7f37" stroke-width="1.4"/>
+  <rect x="570" y="62" width="3.5" height="46" rx="1.75" fill="#1a7f37"/>
+  <text x="731" y="73" text-anchor="middle" class="tag-green">PRE-OVERLAY · ASYNC WORKER</text>
+  <text x="731" y="89" text-anchor="middle" class="node-title">Screenshot Capture</text>
+  <text x="731" y="105" text-anchor="middle" class="node-sub">HDR PNG · JXL · OpenEXR + Optional SDR Copy</text>
+  <rect x="570" y="142" width="196" height="66" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1.4"/>
+  <text x="668" y="169" text-anchor="middle" class="node-title">Direct Passthrough</text>
+  <text x="668" y="188" text-anchor="middle" class="node-sub">Original HDR + ImGui</text>
+  <line x1="766" y1="175" x2="784" y2="175" stroke="#8c959f" stroke-width="1.7" marker-end="url(#arr-n)"/>
+  <rect x="786" y="142" width="106" height="66" rx="8" fill="#fffaf0" stroke="#bf8700" stroke-width="1.4"/>
+  <rect x="786" y="152" width="3.5" height="46" rx="1.75" fill="#9a6700"/>
+  <text x="839" y="169" text-anchor="middle" class="node-title">HDR Monitor</text>
+  <text x="839" y="188" text-anchor="middle" class="node-sub">Untouched Signal</text>
+</svg>
