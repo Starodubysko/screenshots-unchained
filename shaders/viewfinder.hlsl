@@ -11,6 +11,10 @@ bool IsFiniteF(float v) {
     return (asuint(v) & 0x7F800000u) != 0x7F800000u;
 }
 
+bool3 IsFinite3(float3 v) {
+    return (asuint(v) & 0x7F800000u) != 0x7F800000u;
+}
+
 #ifdef SU_COPY_DEPTH
 
 cbuffer DepthCopyCB : register(b0) {
@@ -51,6 +55,10 @@ float4 PSCopyDepth(float4 pos : SV_Position) : SV_Target {
         uv.y += g_dc_y_offset / 2.000000001;
     }
 
+    if (!IsFiniteF(uv.x) || !IsFiniteF(uv.y)) {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+    uv = saturate(uv);
     int2 max_px = int2(max(int(g_dc_src_w) - 1, 0), max(int(g_dc_src_h) - 1, 0));
     int2 texel = clamp(int2(floor(uv * float2(g_dc_src_w, g_dc_src_h))), int2(0, 0), max_px);
     float depth = tSource.Load(int3(texel, 0)).x * g_dc_multiplier;
@@ -66,7 +74,10 @@ float4 PSCopyDepth(float4 pos : SV_Position) : SV_Target {
     }
     const float far_p = max(g_dc_far_plane, 1.0);
     float denom = far_p - depth * (far_p - 1.0);
-    float lin = (abs(denom) > 1e-7) ? saturate(depth / denom) : ((depth > 0.5) ? 1.0 : 0.0);
+    float lin = (IsFiniteF(denom) && abs(denom) > 1e-7) ? saturate(depth / denom) : ((depth > 0.5) ? 1.0 : 0.0);
+    if (!IsFiniteF(lin)) {
+        lin = 0.0;
+    }
     return float4(lin, 0.0, 0.0, 1.0);
 }
 
@@ -164,7 +175,7 @@ float3 OklabToRgb(float3 lab) {
 }
 
 float3 ClampOklabToRgb01(float3 lab) {
-    if (!all(isfinite(lab)) || lab.x <= 0.0) {
+    if (!all(IsFinite3(lab)) || lab.x <= 0.0) {
         return float3(0.0, 0.0, 0.0);
     }
     if (lab.x >= 1.0) {
@@ -172,7 +183,7 @@ float3 ClampOklabToRgb01(float3 lab) {
     }
     // Check only the monotone upper bound at 1 to avoid OKLab's blue-black cubic concavity notch.
     float3 rgb = OklabToRgb(lab);
-    if (max(rgb.x, max(rgb.y, rgb.z)) <= 1.0) {
+    if (all(IsFinite3(rgb)) && max(rgb.x, max(rgb.y, rgb.z)) <= 1.0) {
         return saturate(rgb);
     }
     float lo = 0.0;
@@ -181,17 +192,17 @@ float3 ClampOklabToRgb01(float3 lab) {
     for (int i = 0; i < 12; ++i) {
         float mid = 0.5 * (lo + hi);
         float3 test_rgb = OklabToRgb(float3(lab.x, lab.y * mid, lab.z * mid));
-        if (max(test_rgb.x, max(test_rgb.y, test_rgb.z)) <= 1.0) {
+        if (all(IsFinite3(test_rgb)) && max(test_rgb.x, max(test_rgb.y, test_rgb.z)) <= 1.0) {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    return saturate(OklabToRgb(float3(lab.x, lab.y * lo, lab.z * lo)));
+    return saturate(SanitizeFinite3(OklabToRgb(float3(lab.x, lab.y * lo, lab.z * lo))));
 }
 
 float3 GamutClipLinearRgb01(float3 scaled) {
-    if (all(isfinite(scaled)) && max(scaled.x, max(scaled.y, scaled.z)) <= 1.0) {
+    if (all(IsFinite3(scaled)) && max(scaled.x, max(scaled.y, scaled.z)) <= 1.0) {
         return saturate(scaled);
     }
     float3 lab = RgbToOklab(scaled);
@@ -212,7 +223,7 @@ float3 PqToNits(float3 e) {
 }
 
 float NitsToPqScalar(float nits) {
-    if (!isfinite(nits) || nits <= 0.0) {
+    if (!IsFiniteF(nits) || nits <= 0.0) {
         return 0.0;
     }
     const float m1 = 2610.0 / 16384.0;
@@ -233,7 +244,7 @@ float3 Bt2020ToBt709(float3 c) {
 }
 
 float Bt2390Scalar(float nits) {
-    if (!isfinite(nits) || nits <= 0.0 || g_bt_src_e <= 1e-6) return 0.0;
+    if (!IsFiniteF(nits) || nits <= 0.0 || g_bt_src_e <= 1e-6) return 0.0;
     if (nits <= g_bt_ks_nits) return nits;
     float e = min(NitsToPqScalar(nits) * g_bt_inv_src_e, 1.0);
     if (e > g_bt_ks && g_bt_inv_one_minus_ks > 0.0) {
@@ -258,7 +269,7 @@ float3 TonemapBt2390Scaled(float3 gamut_nits) {
     float gain = g_exp_scale * (kDiffuseWhiteNits / max(g_paper_white_nits, 1.0));
     float3 exposed = gamut_nits * gain;
     float luma = dot(exposed, kLuma709);
-    if (!isfinite(luma) || luma <= 1e-6) {
+    if (!IsFiniteF(luma) || luma <= 1e-6) {
         return float3(0.0, 0.0, 0.0);
     }
     float luma_tm = Bt2390Scalar(luma);
@@ -268,7 +279,7 @@ float3 TonemapBt2390Scaled(float3 gamut_nits) {
 float3 TonemapAgX(float3 gamut_nits) {
     float gain = g_exp_scale / max(g_paper_white_nits, 1.0);
     float3 c = gamut_nits * gain;
-    if (!all(isfinite(c))) {
+    if (!all(IsFinite3(c))) {
         return float3(0.0, 0.0, 0.0);
     }
     float3 v = float3(
@@ -291,7 +302,7 @@ float3 TonemapNeutralScaled(float3 gamut_nits) {
     float gain = g_exp_scale / pw;
     float3 c = gamut_nits * gain;
     float luma = dot(c, kLuma709);
-    if (!isfinite(luma) || luma <= 1e-6) {
+    if (!IsFiniteF(luma) || luma <= 1e-6) {
         return float3(0.0, 0.0, 0.0);
     }
     const float knee = 0.55;
@@ -329,7 +340,7 @@ float3 ElZoneColor(float y_nits) {
 float3 ReshapeUniformToTriangle(float3 v) {
     v = frac(v + 0.5);
     float3 orig = v * 2.0 - 1.0;
-    float3 rnd = (orig == 0.0) ? -1.0 : (orig * rsqrt(abs(orig)));
+    float3 rnd = (orig == 0.0) ? -1.0 : (orig * rsqrt(max(abs(orig), 1e-20)));
     return rnd - sign(orig);
 }
 
@@ -393,13 +404,15 @@ float3 RunViewfinderSrgb(float3 nits709, float4 sv_pos) {
                 clipped = (luma_nits * g_exp_scale * pw_scale) >= clip_nits;
             }
             if (clipped) {
-                float stripe = step(0.5, frac((sv_pos.x + sv_pos.y) * 0.08 + float(g_frame_index) * 0.03));
+                float phase = float(g_frame_index % 1000u) * 0.03;
+                float stripe = step(0.5, frac((sv_pos.x + sv_pos.y) * 0.08 + phase));
                 result = lerp(result, float3(1.0, 0.15, 0.15), stripe * 0.65);
             }
         } else if (g_mode == 3u) {
             float min_709 = min(nits709.x, min(nits709.y, nits709.z));
             if (IsFiniteF(min_709) && min_709 < -0.5) {
-                float stripe = step(0.5, frac((sv_pos.x - sv_pos.y) * 0.08 + float(g_frame_index) * 0.03));
+                float phase = float(g_frame_index % 1000u) * 0.03;
+                float stripe = step(0.5, frac((sv_pos.x - sv_pos.y) * 0.08 + phase));
                 float strength = saturate((-min_709 - 0.5) / max(dot(max(nits709, 0.0), kLuma709) * 0.25, 10.0));
                 float w = lerp(0.35, 0.78, strength) * (0.45 + 0.55 * stripe);
                 result = lerp(result, float3(0.95, 0.20, 0.88), w);
@@ -413,7 +426,8 @@ float4 PSViewfinderHDR10(float4 pos : SV_Position) : SV_Target {
     float4 src = tSource.Load(int3(int2(pos.xy), 0));
     float3 nits709 = Bt2020ToBt709(PqToNits(src.rgb));
     float3 srgb = RunViewfinderSrgb(nits709, pos);
-    return float4(srgb, src.a);
+    float alpha = IsFiniteF(src.a) ? saturate(src.a) : 1.0;
+    return float4(srgb, alpha);
 }
 
 float4 PSViewfinderScRGB(float4 pos : SV_Position) : SV_Target {
@@ -421,7 +435,8 @@ float4 PSViewfinderScRGB(float4 pos : SV_Position) : SV_Target {
     float3 nits709 = SanitizeFinite3(src.rgb) * kScRgbUnitNits;
     float3 srgb = RunViewfinderSrgb(nits709, pos);
     // DWM applies linear to sRGB OETF onto G10_P709 scRGB.
-    return float4(SrgbToLinear(srgb), src.a);
+    float alpha = IsFiniteF(src.a) ? saturate(src.a) : 1.0;
+    return float4(SrgbToLinear(srgb), alpha);
 }
 
 float4 PSViewfinderSdrRepair(float4 pos : SV_Position) : SV_Target {
@@ -436,7 +451,8 @@ float4 PSViewfinderSdrRepair(float4 pos : SV_Position) : SV_Target {
     } else {
         col = ApplySrgbDither(col, pos.xy);
     }
-    return float4(col, src.a);
+    float alpha = IsFiniteF(src.a) ? saturate(src.a) : 1.0;
+    return float4(col, alpha);
 }
 
 #endif

@@ -13,6 +13,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace su {
@@ -25,6 +26,7 @@ struct PendingUpgrade {
     reshade::api::format target_format = reshade::api::format::unknown;
     reshade::api::format original_format = reshade::api::format::unknown;
     bool original_was_srgb = false;
+    bool flip_upgraded = false;
     SwapchainSkipReason skip_reason = SwapchainSkipReason::None;
 };
 
@@ -34,8 +36,11 @@ struct BufferRecord {
 };
 
 struct SwapchainRecord {
+    reshade::api::device *dev = nullptr;
     void *hwnd = nullptr;
+    void *native = nullptr;
     bool upgraded = false;
+    bool flip_upgraded = false;
     reshade::api::format target_format = reshade::api::format::unknown;
     reshade::api::format original_format = reshade::api::format::unknown;
     bool original_was_srgb = false;
@@ -51,6 +56,7 @@ std::shared_mutex g_mutex;
 std::unordered_map<void *, PendingUpgrade> g_pending;
 std::unordered_map<uint64_t, BufferRecord> g_buffers;
 std::unordered_map<reshade::api::swapchain *, SwapchainRecord> g_swapchains;
+std::unordered_set<void *> g_flip_upgraded_native;
 
 bool is_8bit_sdr_format(reshade::api::format fmt, bool &was_srgb) {
     using F = reshade::api::format;
@@ -100,8 +106,21 @@ void erase_swapchain_locked(reshade::api::swapchain *sc) {
     if (it == g_swapchains.end()) {
         return;
     }
+    if (it->second.native != nullptr) {
+        g_flip_upgraded_native.erase(it->second.native);
+    }
     clear_buffers_locked(it->second);
     g_swapchains.erase(it);
+}
+
+void prune_dead_pending_locked() {
+    for (auto it = g_pending.begin(); it != g_pending.end(); ) {
+        if (!IsWindow(static_cast<HWND>(it->first))) {
+            it = g_pending.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 const SwapchainRecord *find_upgraded_by_hwnd_locked(void *hwnd) {
@@ -118,15 +137,16 @@ const SwapchainRecord *find_upgraded_by_hwnd_locked(void *hwnd) {
 }
 
 SwapchainUpgradeState to_upgrade_state(const SwapchainRecord &rec) {
-    return {
-        rec.upgraded,
-        rec.srgb_rtv_seen,
-        rec.original_format,
-        rec.skip_reason,
-        rec.rtv_rewrites,
-        rec.srv_rewrites,
-        rec.resize_count
-    };
+    SwapchainUpgradeState out;
+    out.upgraded = rec.upgraded;
+    out.flip_upgraded = rec.flip_upgraded;
+    out.srgb_rtv_seen = rec.srgb_rtv_seen;
+    out.original_format = rec.original_format;
+    out.skip_reason = rec.skip_reason;
+    out.rtv_rewrites = rec.rtv_rewrites;
+    out.srv_rewrites = rec.srv_rewrites;
+    out.resize_count = rec.resize_count;
+    return out;
 }
 
 } // namespace
@@ -137,9 +157,11 @@ bool on_upgrade_create_swapchain(reshade::api::device_api api, reshade::api::swa
             return;
         }
         std::unique_lock<std::shared_mutex> lock(g_mutex);
+        prune_dead_pending_locked();
         g_pending[hwnd] = PendingUpgrade{
             reshade::api::format::unknown,
             desc.back_buffer.texture.format,
+            false,
             false,
             reason
         };
@@ -153,6 +175,7 @@ bool on_upgrade_create_swapchain(reshade::api::device_api api, reshade::api::swa
     }
 
     bool prev_upgraded = false;
+    bool prev_flip_upgraded = false;
     reshade::api::format prev_target = reshade::api::format::unknown;
     reshade::api::format prev_orig_fmt = reshade::api::format::unknown;
     bool prev_orig_srgb = false;
@@ -160,6 +183,7 @@ bool on_upgrade_create_swapchain(reshade::api::device_api api, reshade::api::swa
         std::shared_lock<std::shared_mutex> lock(g_mutex);
         if (const SwapchainRecord *prev = find_upgraded_by_hwnd_locked(hwnd)) {
             prev_upgraded = true;
+            prev_flip_upgraded = prev->flip_upgraded;
             prev_target = prev->target_format;
             prev_orig_fmt = prev->original_format;
             prev_orig_srgb = prev->original_was_srgb;
@@ -171,8 +195,19 @@ bool on_upgrade_create_swapchain(reshade::api::device_api api, reshade::api::swa
         return false;
     }
 
-    if (desc.back_buffer.texture.width < 320 || desc.back_buffer.texture.height < 240) {
-        // Minimized or 0x0 ResizeBuffers(1, ...) on an already-upgraded FLIP_* swapchain still needs at least 2 back buffers.
+    uint32_t eff_w = desc.back_buffer.texture.width;
+    uint32_t eff_h = desc.back_buffer.texture.height;
+    if (eff_w == 0 && eff_h == 0 && hwnd != nullptr) {
+        RECT rc{};
+        if (GetClientRect(static_cast<HWND>(hwnd), &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+            eff_w = static_cast<uint32_t>(rc.right - rc.left);
+            eff_h = static_cast<uint32_t>(rc.bottom - rc.top);
+        }
+    }
+    const bool zero_resize_upgraded =
+        prev_upgraded && desc.back_buffer.texture.width == 0 && desc.back_buffer.texture.height == 0;
+    if (!zero_resize_upgraded && (eff_w < 320 || eff_h < 240)) {
+        // Minimized or small ResizeBuffers(1, ...) on an already-upgraded FLIP_* swapchain still needs at least 2 back buffers.
         if (api == reshade::api::device_api::d3d11 &&
             (prev_upgraded || is_flip_mode(desc.present_mode)) &&
             desc.back_buffer_count == 1) {
@@ -240,12 +275,15 @@ bool on_upgrade_create_swapchain(reshade::api::device_api api, reshade::api::swa
     if (desc.back_buffer_count == 1) {
         desc.back_buffer_count = 2;
     }
+    bool flip_upgraded = prev_flip_upgraded;
     switch (desc.present_mode) {
     case static_cast<uint32_t>(DXGI_SWAP_EFFECT_DISCARD):
         desc.present_mode = static_cast<uint32_t>(DXGI_SWAP_EFFECT_FLIP_DISCARD);
+        flip_upgraded = true;
         break;
     case static_cast<uint32_t>(DXGI_SWAP_EFFECT_SEQUENTIAL):
         desc.present_mode = static_cast<uint32_t>(DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL);
+        flip_upgraded = true;
         break;
     default:
         break;
@@ -253,7 +291,8 @@ bool on_upgrade_create_swapchain(reshade::api::device_api api, reshade::api::swa
 
     if (hwnd != nullptr) {
         std::unique_lock<std::shared_mutex> lock(g_mutex);
-        g_pending[hwnd] = PendingUpgrade{target, orig_fmt, was_srgb, SwapchainSkipReason::None};
+        prune_dead_pending_locked();
+        g_pending[hwnd] = PendingUpgrade{target, orig_fmt, was_srgb, flip_upgraded, SwapchainSkipReason::None};
     }
     return true;
 }
@@ -264,6 +303,7 @@ bool on_upgrade_init_swapchain(reshade::api::swapchain *sc, bool resize) {
     }
     const auto api = sc->get_device()->get_api();
     void *const hwnd = sc->get_hwnd();
+    void *const native = reinterpret_cast<void *>(sc->get_native());
 
     PendingUpgrade pending{};
     bool had_pending = false;
@@ -281,27 +321,38 @@ bool on_upgrade_init_swapchain(reshade::api::swapchain *sc, bool resize) {
     if (count == 0) {
         return false;
     }
-    const auto bb_desc = sc->get_device()->get_resource_desc(sc->get_back_buffer(0));
+    const auto bb0 = sc->get_back_buffer(0);
+    if (bb0.handle == 0) {
+        return false;
+    }
+    const auto bb_desc = sc->get_device()->get_resource_desc(bb0);
     const auto actual_fmt = reshade::api::format_to_default_typed(bb_desc.texture.format, 0);
 
     std::unique_lock<std::shared_mutex> lock(g_mutex);
     const auto prev_it = g_swapchains.find(sc);
     const bool had_prev = (prev_it != g_swapchains.end());
     const bool prev_upgraded = had_prev && prev_it->second.upgraded;
+    const bool prev_flip_upgraded = had_prev && prev_it->second.flip_upgraded;
     const uint32_t next_resizes = (had_prev ? prev_it->second.resize_count : 0u) + (resize ? 1u : 0u);
     const uint32_t prev_rtv_rewrites = had_prev ? prev_it->second.rtv_rewrites : 0u;
     const uint32_t prev_srv_rewrites = had_prev ? prev_it->second.srv_rewrites : 0u;
 
     if (api != reshade::api::device_api::d3d11) {
         SwapchainRecord diag;
+        diag.dev = sc->get_device();
         diag.hwnd = hwnd;
+        diag.native = native;
         diag.upgraded = false;
+        diag.flip_upgraded = false;
         diag.original_format = (had_pending && pending.original_format != reshade::api::format::unknown)
             ? pending.original_format
             : actual_fmt;
         diag.skip_reason = had_pending ? pending.skip_reason : SwapchainSkipReason::NonD3D11;
         diag.resize_count = next_resizes;
         erase_swapchain_locked(sc);
+        if (native != nullptr) {
+            g_flip_upgraded_native.erase(native);
+        }
         g_swapchains.emplace(sc, std::move(diag));
         return false;
     }
@@ -316,9 +367,14 @@ bool on_upgrade_init_swapchain(reshade::api::swapchain *sc, bool resize) {
     }
 
     if (expected == reshade::api::format::unknown || actual_fmt != expected) {
+        // DXGI keeps the FLIP swap effect across ResizeBuffers even if the format upgrade stops.
+        const bool keep_flip = resize && prev_flip_upgraded;
         SwapchainRecord diag;
+        diag.dev = sc->get_device();
         diag.hwnd = hwnd;
+        diag.native = native;
         diag.upgraded = false;
+        diag.flip_upgraded = keep_flip;
         diag.original_format = (had_pending && pending.original_format != reshade::api::format::unknown)
             ? pending.original_format
             : actual_fmt;
@@ -333,6 +389,13 @@ bool on_upgrade_init_swapchain(reshade::api::swapchain *sc, bool resize) {
         diag.srv_rewrites = prev_srv_rewrites;
         diag.resize_count = next_resizes;
         erase_swapchain_locked(sc);
+        if (native != nullptr) {
+            if (keep_flip) {
+                g_flip_upgraded_native.insert(native);
+            } else {
+                g_flip_upgraded_native.erase(native);
+            }
+        }
         g_swapchains.emplace(sc, std::move(diag));
         return false;
     }
@@ -343,12 +406,19 @@ bool on_upgrade_init_swapchain(reshade::api::swapchain *sc, bool resize) {
     const reshade::api::format orig_fmt = requested_upgrade
         ? pending.original_format
         : (had_prev ? prev_it->second.original_format : actual_fmt);
-    const bool seen_srgb = prev_upgraded ? prev_it->second.srgb_rtv_seen : orig_srgb;
+    const bool seen_srgb = orig_srgb || (prev_upgraded && prev_it->second.srgb_rtv_seen);
+    const bool flip_upgraded =
+        (requested_upgrade && pending.flip_upgraded) ||
+        (prev_upgraded && prev_flip_upgraded) ||
+        (resize && prev_flip_upgraded);
     erase_swapchain_locked(sc);
 
     SwapchainRecord rec;
+    rec.dev = sc->get_device();
     rec.hwnd = hwnd;
+    rec.native = native;
     rec.upgraded = true;
+    rec.flip_upgraded = flip_upgraded;
     rec.target_format = expected;
     rec.original_format = orig_fmt;
     rec.original_was_srgb = orig_srgb;
@@ -360,8 +430,17 @@ bool on_upgrade_init_swapchain(reshade::api::swapchain *sc, bool resize) {
     rec.buffers.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
         const uint64_t h = sc->get_back_buffer(i).handle;
-        rec.buffers.push_back(h);
-        g_buffers[h] = BufferRecord{sc, expected};
+        if (h != 0) {
+            rec.buffers.push_back(h);
+            g_buffers[h] = BufferRecord{sc, expected};
+        }
+    }
+    if (native != nullptr) {
+        if (flip_upgraded) {
+            g_flip_upgraded_native.insert(native);
+        } else {
+            g_flip_upgraded_native.erase(native);
+        }
     }
     g_swapchains.emplace(sc, std::move(rec));
     return requested_upgrade;
@@ -372,14 +451,44 @@ void on_upgrade_destroy_swapchain(reshade::api::swapchain *sc, bool resize) {
         return;
     }
     std::unique_lock<std::shared_mutex> lock(g_mutex);
+    auto it = g_swapchains.find(sc);
     if (resize) {
-        auto it = g_swapchains.find(sc);
         if (it != g_swapchains.end()) {
             clear_buffers_locked(it->second);
         }
         return;
     }
-    erase_swapchain_locked(sc);
+    if (it != g_swapchains.end()) {
+        if (it->second.hwnd != nullptr) {
+            g_pending.erase(it->second.hwnd);
+        }
+        if (it->second.native != nullptr) {
+            g_flip_upgraded_native.erase(it->second.native);
+        }
+        clear_buffers_locked(it->second);
+        g_swapchains.erase(it);
+    }
+}
+
+void on_upgrade_destroy_device(reshade::api::device *dev) {
+    if (dev == nullptr) {
+        return;
+    }
+    std::unique_lock<std::shared_mutex> lock(g_mutex);
+    for (auto it = g_swapchains.begin(); it != g_swapchains.end(); ) {
+        if (it->second.dev == dev) {
+            if (it->second.hwnd != nullptr) {
+                g_pending.erase(it->second.hwnd);
+            }
+            if (it->second.native != nullptr) {
+                g_flip_upgraded_native.erase(it->second.native);
+            }
+            clear_buffers_locked(it->second);
+            it = g_swapchains.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 bool on_upgrade_create_resource_view(
@@ -468,6 +577,14 @@ SwapchainUpgradeState get_swapchain_upgrade_state_for_runtime(reshade::api::effe
         }
     }
     return {};
+}
+
+bool is_native_swapchain_flip_upgraded(void *native_swapchain) {
+    if (native_swapchain == nullptr) {
+        return false;
+    }
+    std::shared_lock<std::shared_mutex> lock(g_mutex);
+    return g_flip_upgraded_native.count(native_swapchain) != 0;
 }
 
 const char *swapchain_skip_reason_label(SwapchainSkipReason r) {

@@ -119,7 +119,7 @@ struct HotSettings {
     ExrCompression exr_compression = ExrCompression::Piz;
     JxlQuality jxl_quality = JxlQuality::Balanced;
     ExrPrimaries exr_primaries = ExrPrimaries::Rec2020;
-    bool exr_include_depth = false;
+    bool include_depth = false;
     SdrCopyFormat sdr_copy_format = SdrCopyFormat::Png;
     bool sdr_copy_auto = true;
     SdrCopyDepth sdr_copy_depth = SdrCopyDepth::Bits8;
@@ -258,7 +258,9 @@ inline float compute_effective_reported_peak_nits(
             ? std::round(real_display_peak_nits)
             : 1000.0f;
     }
-    return s.reported_peak_nits;
+    return std::isfinite(s.reported_peak_nits)
+        ? std::clamp(s.reported_peak_nits, 400.0f, 10000.0f)
+        : 1000.0f;
 }
 
 } // namespace su

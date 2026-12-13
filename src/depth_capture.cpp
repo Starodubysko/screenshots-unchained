@@ -2,7 +2,6 @@
 #include "depth_capture.hpp"
 #include "color_math.hpp"
 #include "config.hpp"
-#include "display_hooks.hpp"
 #include "log.hpp"
 
 #include "ps_copy_depth.h"
@@ -60,6 +59,8 @@ struct ResolvedDepthSource {
     reshade::api::resource_view srv = {0};
     reshade::api::resource res = {0};
     reshade::api::resource_desc desc{};
+    uint32_t src_width = 0;
+    uint32_t src_height = 0;
     reshade::api::resource_usage restore_state = reshade::api::resource_usage::undefined;
 };
 
@@ -67,12 +68,11 @@ std::mutex g_depth_mutex;
 DepthGpuResources g_depth_gpu;
 std::unordered_map<reshade::api::effect_runtime *, bool> g_gd_runs_before_us_map;
 
-void release_depth_gpu_locked(reshade::api::command_queue *queue = nullptr) {
+void release_depth_gpu_locked(reshade::api::command_queue *wait_queue = nullptr) {
     reshade::api::device *dev = g_depth_gpu.dev;
     if (dev != nullptr) {
-        reshade::api::command_queue *q = (queue != nullptr) ? queue : g_depth_gpu.queue;
-        if (q != nullptr && (g_depth_gpu.ready || g_depth_gpu.rt_res.handle != 0)) {
-            q->wait_idle();
+        if (wait_queue != nullptr && (g_depth_gpu.ready || g_depth_gpu.rt_res.handle != 0)) {
+            wait_queue->wait_idle();
         }
         if (g_depth_gpu.pipe_copy_depth.handle) dev->destroy_pipeline(g_depth_gpu.pipe_copy_depth);
         if (g_depth_gpu.layout.handle) dev->destroy_pipeline_layout(g_depth_gpu.layout);
@@ -94,6 +94,9 @@ bool ensure_depth_gpu_locked(
     }
     if (g_depth_gpu.ready && g_depth_gpu.dev == dev &&
         g_depth_gpu.width == width && g_depth_gpu.height == height) {
+        if (queue != nullptr && g_depth_gpu.queue != nullptr && queue != g_depth_gpu.queue) {
+            g_depth_gpu.queue->wait_idle();
+        }
         if (queue != nullptr) g_depth_gpu.queue = queue;
         if (sc != nullptr) g_depth_gpu.swapchain = sc;
         return true;
@@ -162,12 +165,52 @@ bool is_generic_depth_format(reshade::api::format fmt) {
     switch (fmt) {
     case F::r16_typeless:
     case F::r16_unorm:
+    case F::r16_float:
     case F::r32_typeless:
     case F::r32_float:
         return true;
     default:
         return false;
     }
+}
+
+bool is_incompatible_depth_view_format(reshade::api::format fmt) {
+    using F = reshade::api::format;
+    switch (fmt) {
+    case F::s8_uint:
+    case F::x24_unorm_g8_uint:
+    case F::x32_float_g8_uint:
+    case F::r8_uint:
+    case F::r8_sint:
+    case F::r16_uint:
+    case F::r16_sint:
+    case F::r32_uint:
+    case F::r32_sint:
+    case F::r8g8_uint:
+    case F::r8g8_sint:
+    case F::r16g16_uint:
+    case F::r16g16_sint:
+    case F::r32g32_uint:
+    case F::r32g32_sint:
+    case F::r8g8b8a8_uint:
+    case F::r8g8b8a8_sint:
+    case F::r10g10b10a2_uint:
+    case F::b10g10r10a2_uint:
+    case F::r16g16b16a16_uint:
+    case F::r16g16b16a16_sint:
+    case F::r32g32b32a32_uint:
+    case F::r32g32b32a32_sint:
+        return true;
+    default:
+        return false;
+    }
+}
+
+uint32_t mip_dim(uint32_t base_dim, uint32_t first_level) {
+    if (base_dim == 0u) {
+        return 0u;
+    }
+    return (first_level < 31u) ? std::max(1u, base_dim >> first_level) : 1u;
 }
 
 bool contains_ascii_icase(const char *haystack, const char *needle) {
@@ -189,9 +232,13 @@ bool contains_ascii_icase(const char *haystack, const char *needle) {
     return false;
 }
 
-bool gd_runs_before_us_locked(reshade::api::effect_runtime *rt) {
+bool gd_runs_before_us_locked(reshade::api::effect_runtime *rt, bool has_gd_data) {
     const auto it = g_gd_runs_before_us_map.find(rt);
-    return it != g_gd_runs_before_us_map.end() && it->second;
+    if (it != g_gd_runs_before_us_map.end()) {
+        return it->second;
+    }
+    // Runtime initialized before our callback registered, so Generic Depth runs first.
+    return has_gd_data;
 }
 
 ResolvedDepthSource resolve_depth_source_locked(
@@ -213,19 +260,27 @@ ResolvedDepthSource resolve_depth_source_locked(
         return out;
     }
 
-    const bool gd_runs_before_us = gd_runs_before_us_locked(rt);
+    const auto *gd = rt->get_private_data<GenericDepthData>();
+    const bool gd_runs_before_us = gd_runs_before_us_locked(rt, gd != nullptr);
     const bool is_d3d11 = (dev->get_api() == device_api::d3d11);
+    bool gd_blocked_by_effects_off = false;
 
     // Generic Depth private data handles upscaled depth and presets without depth shaders.
     // When loaded before Generic Depth, finish_effects sees depth already in shader_resource.
-    if (const auto *gd = rt->get_private_data<GenericDepthData>();
-        gd != nullptr && gd->selected_shader_resource.handle != 0) {
+    if (gd != nullptr && gd->selected_shader_resource.handle != 0 &&
+        (gd->using_backup_texture ||
+         gd->selected_depth_stencil.handle != 0 ||
+         gd->override_depth_stencil.handle != 0)) {
         const resource_view_desc vdesc = dev->get_resource_view_desc(gd->selected_shader_resource);
         const resource res = dev->get_resource_from_view(gd->selected_shader_resource);
-        if (vdesc.type == resource_view_type::texture_2d && res.handle != 0) {
+        if (vdesc.type == resource_view_type::texture_2d &&
+            !is_incompatible_depth_view_format(vdesc.format) &&
+            res.handle != 0) {
             const resource_desc desc = dev->get_resource_desc(res);
             if (desc.type == resource_type::texture_2d && desc.texture.samples <= 1 &&
                 desc.texture.width > 0 && desc.texture.height > 0) {
+                const uint32_t src_w = mip_dim(desc.texture.width, vdesc.texture.first_level);
+                const uint32_t src_h = mip_dim(desc.texture.height, vdesc.texture.first_level);
                 if (gd->using_backup_texture) {
                     if (!effects_ran_this_frame) {
                         int copy_before_clears = 0;
@@ -239,32 +294,41 @@ ResolvedDepthSource resolve_depth_source_locked(
                     out.srv = gd->selected_shader_resource;
                     out.res = res;
                     out.desc = desc;
+                    out.src_width = src_w;
+                    out.src_height = src_h;
                     out.restore_state = in_copy_dest ? resource_usage::copy_dest : resource_usage::undefined;
                     out_status = DepthCaptureStatus::Ok;
                     return out;
                 }
                 if (in_finish_effects || is_d3d11) {
-                    const bool gd_already_finished = (!in_finish_effects || gd_runs_before_us);
+                    const bool gd_already_finished = (!effects_ran_this_frame || !in_finish_effects || gd_runs_before_us);
                     out.srv = gd->selected_shader_resource;
                     out.res = res;
                     out.desc = desc;
+                    out.src_width = src_w;
+                    out.src_height = src_h;
                     out.restore_state = gd_already_finished
                         ? (resource_usage::depth_stencil | resource_usage::shader_resource)
                         : resource_usage::undefined;
                     out_status = DepthCaptureStatus::Ok;
                     return out;
                 }
+                gd_blocked_by_effects_off = true;
             }
         }
     }
 
-    auto try_accept_srv = [&](resource_view srv, bool require_depth_fmt, bool name_mentions_depth,
-                              ResolvedDepthSource &dst) -> bool {
+    auto try_accept_srv = [&](resource_view srv, bool is_known_depth_var, bool name_mentions_depth,
+                              ResolvedDepthSource &dst, bool *out_strong_depth = nullptr) -> bool {
+        if (out_strong_depth != nullptr) {
+            *out_strong_depth = false;
+        }
         if (srv.handle == 0) {
             return false;
         }
         const resource_view_desc vdesc = dev->get_resource_view_desc(srv);
-        if (vdesc.type != resource_view_type::texture_2d) {
+        if (vdesc.type != resource_view_type::texture_2d ||
+            is_incompatible_depth_view_format(vdesc.format)) {
             return false;
         }
         const resource res = dev->get_resource_from_view(srv);
@@ -276,25 +340,31 @@ ResolvedDepthSource resolve_depth_source_locked(
             desc.texture.width == 0 || desc.texture.height == 0) {
             return false;
         }
+        const uint32_t src_w = mip_dim(desc.texture.width, vdesc.texture.first_level);
+        const uint32_t src_h = mip_dim(desc.texture.height, vdesc.texture.first_level);
         const bool is_ds = (desc.usage & resource_usage::depth_stencil) != 0;
         if (!in_finish_effects && is_ds && !is_d3d11) {
             return false;
         }
-        if (require_depth_fmt) {
-            const bool strict_fmt = is_strict_depth_format(desc.texture.format) || is_strict_depth_format(vdesc.format);
-            const bool generic_fmt = is_generic_depth_format(desc.texture.format) || is_generic_depth_format(vdesc.format);
-            // Allow upscaled/dynamic-resolution depth buffers (DLSS/FSR/XeSS/DRS) that do not match backbuffer size.
-            const bool reasonable_size = (desc.texture.width >= 64u && desc.texture.height >= 64u);
-            if (!is_ds && !strict_fmt && !(generic_fmt && name_mentions_depth && reasonable_size)) {
-                return false;
-            }
+        const bool strict_fmt = is_strict_depth_format(desc.texture.format) || is_strict_depth_format(vdesc.format);
+        const bool generic_fmt = is_generic_depth_format(desc.texture.format) || is_generic_depth_format(vdesc.format);
+        // Reject ReShade's 1x1 RGBA8 empty dummy binding when no depth provider is active.
+        const uint32_t min_generic_dim = is_known_depth_var ? 16u : 64u;
+        const bool reasonable_size = (src_w >= min_generic_dim && src_h >= min_generic_dim);
+        if (!is_ds && !strict_fmt && !(generic_fmt && name_mentions_depth && reasonable_size)) {
+            return false;
+        }
+        if (out_strong_depth != nullptr) {
+            *out_strong_depth = is_ds || strict_fmt;
         }
         dst.srv = srv;
         dst.res = res;
         dst.desc = desc;
+        dst.src_width = src_w;
+        dst.src_height = src_h;
         // ReShade's D3D12 backend ORs copy_dest onto every resource; only Generic Depth backup
         // textures need copy_dest transitions (handled above). Other shader textures stay in shader_resource.
-        dst.restore_state = (is_ds && (!in_finish_effects || gd_runs_before_us))
+        dst.restore_state = (is_ds && (!effects_ran_this_frame || !in_finish_effects || gd_runs_before_us))
             ? (resource_usage::depth_stencil | resource_usage::shader_resource)
             : resource_usage::undefined;
         return true;
@@ -308,17 +378,18 @@ ResolvedDepthSource resolve_depth_source_locked(
             resource_view srv{0};
             resource_view srv_srgb{0};
             rt->get_texture_binding(known, &srv, &srv_srgb);
-            if (try_accept_srv(srv, false, true, out)) {
+            if (try_accept_srv(srv, true, true, out)) {
                 out_status = DepthCaptureStatus::Ok;
                 return out;
             }
         }
     }
 
-    ResolvedDepthSource fallback{};
+    ResolvedDepthSource best{};
+    int best_score = 0;
     const float target_ar = (target_h > 0u) ? (static_cast<float>(target_w) / static_cast<float>(target_h)) : 0.0f;
     rt->enumerate_texture_variables(nullptr, [&](effect_runtime *r, effect_texture_variable tv) {
-        if (out.srv.handle != 0) {
+        if (best_score >= 4) {
             return;
         }
         char var_name[128] = {};
@@ -328,26 +399,23 @@ ResolvedDepthSource resolve_depth_source_locked(
         resource_view srv_srgb{0};
         r->get_texture_binding(tv, &srv, &srv_srgb);
         ResolvedDepthSource cand{};
-        if (!try_accept_srv(srv, true, name_is_depth, cand)) {
+        bool strong = false;
+        if (!try_accept_srv(srv, false, name_is_depth, cand, &strong)) {
             return;
         }
-        const float cand_ar = static_cast<float>(cand.desc.texture.width) / static_cast<float>(cand.desc.texture.height);
-        const bool exact_or_similar_ar = (target_ar <= 0.0f) || (std::fabs(cand_ar - target_ar) < 0.25f);
-        if (exact_or_similar_ar) {
-            out = cand;
-        } else if (fallback.srv.handle == 0) {
-            fallback = cand;
+        const float cand_ar = static_cast<float>(cand.src_width) / static_cast<float>(cand.src_height);
+        const bool similar_ar = (target_ar <= 0.0f) || (std::fabs(cand_ar - target_ar) < 0.25f);
+        const int score = (similar_ar ? 2 : 0) + (strong ? 2 : 1);
+        if (score > best_score) {
+            best = cand;
+            best_score = score;
         }
     });
-    if (out.srv.handle != 0) {
+    if (best.srv.handle != 0) {
         out_status = DepthCaptureStatus::Ok;
-        return out;
+        return best;
     }
-    if (fallback.srv.handle != 0) {
-        out_status = DepthCaptureStatus::Ok;
-        return fallback;
-    }
-    out_status = DepthCaptureStatus::NoDepthSrv;
+    out_status = gd_blocked_by_effects_off ? DepthCaptureStatus::EffectsOff : DepthCaptureStatus::NoDepthSrv;
     return out;
 }
 
@@ -402,21 +470,17 @@ void on_depth_destroy_device(reshade::api::device *dev) {
     }
 }
 
-bool wants_exr_depth_capture(reshade::api::swapchain *sc, reshade::api::resource back_buffer) {
+bool wants_depth_capture(reshade::api::swapchain *sc, reshade::api::resource back_buffer) {
     if (!is_capture_requested() || sc == nullptr || sc->get_device() == nullptr || back_buffer.handle == 0) {
         return false;
     }
-    const HotSettings s = get_hot_settings();
-    if (!s.exr_include_depth) {
+    if (!gpu::is_d3d11_or_d3d12(sc->get_device())) {
         return false;
     }
-    const bool is_hdr_src = (classify_swapchain_color(sc) != SourceColorKind::Srgb);
-    const auto bb_desc = sc->get_device()->get_resource_desc(back_buffer);
-    const auto typed_fmt = reshade::api::format_to_default_typed(bb_desc.texture.format, 0);
-    return resolve_effective_export_format(s, is_hdr_src, typed_fmt) == ExportFormat::ExrHdr16;
+    return get_hot_settings().include_depth;
 }
 
-reshade::api::resource prepare_exr_depth_copy(
+reshade::api::resource prepare_depth_copy(
     reshade::api::effect_runtime *rt,
     reshade::api::command_queue *queue,
     reshade::api::command_list *cmd,
@@ -427,10 +491,10 @@ reshade::api::resource prepare_exr_depth_copy(
     DepthCaptureStatus &out_status) {
     using namespace reshade::api;
     out_status = DepthCaptureStatus::Off;
-    if (!wants_exr_depth_capture(sc, back_buffer)) {
+    if (!is_capture_requested() || !get_hot_settings().include_depth) {
         return {0};
     }
-    if (rt == nullptr || queue == nullptr || sc == nullptr || back_buffer.handle == 0) {
+    if (sc == nullptr || sc->get_device() == nullptr || back_buffer.handle == 0) {
         out_status = DepthCaptureStatus::NoDepthSrv;
         return {0};
     }
@@ -439,20 +503,33 @@ reshade::api::resource prepare_exr_depth_copy(
         out_status = DepthCaptureStatus::UnsupportedApi;
         return {0};
     }
+    if (rt == nullptr || queue == nullptr) {
+        out_status = DepthCaptureStatus::NoDepthSrv;
+        return {0};
+    }
 
     std::lock_guard<std::mutex> lock(g_depth_mutex);
     const resource_desc bb_desc = dev->get_resource_desc(back_buffer);
+    if (bb_desc.type != resource_type::texture_2d || bb_desc.texture.width == 0 || bb_desc.texture.height == 0) {
+        out_status = DepthCaptureStatus::PipelineInit;
+        return {0};
+    }
     const ResolvedDepthSource depth = resolve_depth_source_locked(
         rt, dev, bb_desc.texture.width, bb_desc.texture.height,
         in_finish_effects, effects_ran_this_frame, out_status);
     if (depth.srv.handle == 0) {
         if (out_status == DepthCaptureStatus::EffectsOff) {
-            SU_WARN("EXR depth skipped: effects are off and [DEPTH] DepthCopyBeforeClears is 0");
+            SU_WARN("Depth capture skipped: effects are off and [DEPTH] DepthCopyBeforeClears is 0");
         } else if (out_status == DepthCaptureStatus::NoDepthSrv) {
             const auto *gd = rt->get_private_data<GenericDepthData>();
-            SU_WARN("EXR depth skipped: no depth SRV found (generic_depth=%d, selected_srv=%d, in_effects=%d; set [DEPTH] UseAspectRatioHeuristics=0 for upscaled depth above 1.85x)",
+            uint32_t ds_samples = 0;
+            if (gd != nullptr && gd->selected_depth_stencil.handle != 0) {
+                ds_samples = dev->get_resource_desc(gd->selected_depth_stencil).texture.samples;
+            }
+            SU_WARN("Depth capture skipped: no depth SRV found (generic_depth=%d, selected_srv=%d, samples=%u, in_effects=%d; set [DEPTH] UseAspectRatioHeuristics=0 for upscaled depth above 1.85x)",
                      gd != nullptr ? 1 : 0,
                      (gd != nullptr && gd->selected_shader_resource.handle != 0) ? 1 : 0,
+                     ds_samples,
                      in_finish_effects ? 1 : 0);
         }
         return {0};
@@ -462,7 +539,7 @@ reshade::api::resource prepare_exr_depth_copy(
     }
     if (cmd == nullptr || !ensure_depth_gpu_locked(dev, queue, sc, bb_desc.texture.width, bb_desc.texture.height)) {
         out_status = DepthCaptureStatus::PipelineInit;
-        SU_WARN("EXR depth skipped: failed to initialize depth copy pipeline (api=%u, %ux%u)",
+        SU_WARN("Depth capture skipped: failed to initialize depth copy pipeline (api=%u, %ux%u)",
                  static_cast<unsigned>(dev->get_api()), bb_desc.texture.width, bb_desc.texture.height);
         return {0};
     }
@@ -471,8 +548,8 @@ reshade::api::resource prepare_exr_depth_copy(
     DepthCopyCB cb{};
     cb.inv_out_w = 1.0f / static_cast<float>(g_depth_gpu.width);
     cb.inv_out_h = 1.0f / static_cast<float>(g_depth_gpu.height);
-    cb.src_w = static_cast<float>(depth.desc.texture.width);
-    cb.src_h = static_cast<float>(depth.desc.texture.height);
+    cb.src_w = static_cast<float>(depth.src_width);
+    cb.src_h = static_cast<float>(depth.src_height);
     cb.x_scale = (std::isfinite(dp.x_scale) && std::fabs(dp.x_scale) > 1e-6f) ? dp.x_scale : 1.0f;
     cb.y_scale = (std::isfinite(dp.y_scale) && std::fabs(dp.y_scale) > 1e-6f) ? dp.y_scale : 1.0f;
     cb.x_offset = color::sanitize_finite(dp.x_offset);
@@ -524,6 +601,9 @@ reshade::api::resource prepare_exr_depth_copy(
     g_depth_gpu.rt_is_copy_source = true;
 
     if (d3d11_ctx != nullptr) {
+        // Unbind depth SRV before restoring the game's DSV to prevent D3D11 simultaneous-binding hazards.
+        ID3D11ShaderResourceView *null_srv = nullptr;
+        d3d11_ctx->PSSetShaderResources(0, 1, &null_srv);
         guard.restore(d3d11_ctx);
     }
     out_status = DepthCaptureStatus::Ok;

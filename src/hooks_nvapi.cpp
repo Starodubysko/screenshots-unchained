@@ -71,25 +71,35 @@ NvHdrColorV2 g_nv_last_set{};
 size_t g_nv_last_set_size = 0;
 std::mutex g_nv_mutex;
 
+constexpr NvU32 kMaxNvStructBytes = 4096u;
+
 NvU16 to_nv_prim(float v) { return static_cast<NvU16>(std::lround(v * 50000.0f)); }
-NvU16 clamp_u16(float v) { return static_cast<NvU16>(std::clamp(std::round(v), 0.0f, 65535.0f)); }
+NvU16 clamp_u16(float v) {
+    if (!std::isfinite(v)) {
+        return 0u;
+    }
+    return static_cast<NvU16>(std::clamp(std::round(v), 0.0f, 65535.0f));
+}
 
 NvAPI_Status __cdecl hook_GetHdrCapabilities(NvU32 displayId, NvHdrCapsHead *caps) {
     DetourGuard guard;
     const PFN_GetHdrCapabilities orig = real_GetHdrCapabilities.load(std::memory_order_acquire);
     if (is_non_nvidia_active_gpu()) {
+        if (displayId == kFakeOptimusDisplayId) {
+            return -1;
+        }
         return orig ? orig(displayId, caps) : -1;
     }
     const HotSettings s = get_hot_settings();
     const bool native_hdr = is_native_hdr_display();
-    const NvAPI_Status status = (displayId == kFakeOptimusDisplayId && s.spoof_nvapi && !native_hdr)
+    const NvAPI_Status status = (displayId == kFakeOptimusDisplayId)
         ? -1
         : (orig ? orig(displayId, caps) : -1);
     if (native_hdr || caps == nullptr) {
         return status;
     }
     const NvU32 size = caps->version & 0xFFFFu;
-    if (!s.spoof_nvapi || size < sizeof(NvHdrCapsHead)) {
+    if (!s.spoof_nvapi || size < sizeof(NvHdrCapsHead) || size > kMaxNvStructBytes) {
         return status;
     }
     if (status != kNvApiOk) {
@@ -116,33 +126,49 @@ NvAPI_Status __cdecl hook_HdrColorControl(NvU32 displayId, NvHdrColorHead *data)
     DetourGuard guard;
     const PFN_HdrColorControl orig = real_HdrColorControl.load(std::memory_order_acquire);
     if (is_non_nvidia_active_gpu()) {
+        if (displayId == kFakeOptimusDisplayId) {
+            return -1;
+        }
         return orig ? orig(displayId, data) : -1;
     }
     const HotSettings s = get_hot_settings();
     const bool native_hdr = is_native_hdr_display();
     if (native_hdr || !s.spoof_nvapi || data == nullptr) {
+        if (displayId == kFakeOptimusDisplayId) {
+            return -1;
+        }
         return orig ? orig(displayId, data) : -1;
     }
     const NvU32 size = data->version & 0xFFFFu;
+    if (size < sizeof(NvHdrColorHead) || size > kMaxNvStructBytes) {
+        if (displayId == kFakeOptimusDisplayId) {
+            return -1;
+        }
+        return orig ? orig(displayId, data) : -1;
+    }
     if (data->cmd == 1) {
         std::lock_guard<std::mutex> lock(g_nv_mutex);
-        if (size >= sizeof(NvHdrColorHead)) {
-            const size_t copy_bytes = std::min<size_t>(size, sizeof(NvHdrColorV2));
-            std::memset(&g_nv_last_set, 0, sizeof(g_nv_last_set));
-            std::memcpy(&g_nv_last_set, data, copy_bytes);
-            g_nv_last_set_size = copy_bytes;
-        }
+        const size_t copy_bytes = std::min<size_t>(size, sizeof(NvHdrColorV2));
+        std::memset(&g_nv_last_set, 0, sizeof(g_nv_last_set));
+        std::memcpy(&g_nv_last_set, data, copy_bytes);
+        g_nv_last_set_size = copy_bytes;
         const int mode = static_cast<int>(data->hdrMode);
         g_nvapi_hdr_mode.store(mode, std::memory_order_release);
         g_nvapi_explicit_off.store(mode == 0, std::memory_order_release);
         return kNvApiOk;
+    }
+    if (data->cmd != 0) {
+        if (displayId == kFakeOptimusDisplayId) {
+            return -1;
+        }
+        return orig ? orig(displayId, data) : -1;
     }
 
     bool orig_ok = false;
     if (displayId != kFakeOptimusDisplayId && orig != nullptr) {
         orig_ok = (orig(displayId, data) == kNvApiOk);
     }
-    if (!orig_ok && size >= sizeof(NvHdrColorHead)) {
+    if (!orig_ok) {
         // Zero output fields after version + cmd so V2 tail bytes never return stack garbage.
         const size_t hdr_prefix = sizeof(NvU32) * 2u;
         std::memset(reinterpret_cast<char *>(data) + hdr_prefix, 0, size - hdr_prefix);
@@ -151,7 +177,7 @@ NvAPI_Status __cdecl hook_HdrColorControl(NvU32 displayId, NvHdrColorHead *data)
     std::lock_guard<std::mutex> lock(g_nv_mutex);
     const int mode = g_nvapi_hdr_mode.load(std::memory_order_acquire);
     data->hdrMode = static_cast<NvU32>(mode);
-    if (mode != 0 && size >= sizeof(NvHdrColorHead)) {
+    if (mode != 0) {
         data->static_metadata_descriptor_id = g_nv_last_set.head.static_metadata_descriptor_id;
         std::memcpy(data->mastering, g_nv_last_set.head.mastering, sizeof(data->mastering));
         if (size >= sizeof(NvHdrColorV2) && g_nv_last_set_size >= sizeof(NvHdrColorV2)) {
@@ -190,22 +216,17 @@ NvAPI_Status __cdecl hook_EnumNvidiaDisplayHandle(NvU32 thisEnum, void **handle)
 
 NvAPI_Status __cdecl hook_GetAssociatedNvidiaDisplayName(void *dispHandle, char *displayName) {
     DetourGuard guard;
-    const PFN_GetAssociatedNvidiaDisplayName orig = real_GetAssociatedNvidiaDisplayName.load(std::memory_order_acquire);
-    if (is_non_nvidia_active_gpu()) {
-        return orig ? orig(dispHandle, displayName) : -1;
-    }
-    if (dispHandle != kFakeNvDisplayHandle && orig != nullptr) {
-        const NvAPI_Status status = orig(dispHandle, displayName);
-        if (status == kNvApiOk) {
-            return status;
+    // Never forward the synthetic Optimus handle sentinel into nvapi64.dll.
+    if (dispHandle == kFakeNvDisplayHandle) {
+        if (!is_non_nvidia_active_gpu() && displayName != nullptr &&
+            !is_native_hdr_display() && get_hot_settings().spoof_nvapi) {
+            query_primary_display_name(displayName, 64);
+            return kNvApiOk;
         }
+        return -1;
     }
-    if (displayName != nullptr && !is_native_hdr_display() &&
-        get_hot_settings().spoof_nvapi) {
-        query_primary_display_name(displayName, 64);
-        return kNvApiOk;
-    }
-    return -1;
+    const PFN_GetAssociatedNvidiaDisplayName orig = real_GetAssociatedNvidiaDisplayName.load(std::memory_order_acquire);
+    return orig ? orig(dispHandle, displayName) : -1;
 }
 
 NvAPI_Status __cdecl hook_GetGdiPrimaryDisplayId(NvU32 *displayId) {
@@ -222,10 +243,13 @@ NvAPI_Status __cdecl hook_GetGdiPrimaryDisplayId(NvU32 *displayId) {
 
 template <typename Fn>
 void hook_nvapi_fn(void *fn, Fn detour, std::atomic<Fn> &real_slot) {
-    if (fn == nullptr) {
+    if (fn == nullptr || !g_nvapi_hooked.load(std::memory_order_acquire) || is_hooks_removing()) {
         return;
     }
     std::lock_guard<std::mutex> lock(g_hook_mutex);
+    if (!g_nvapi_hooked.load(std::memory_order_acquire)) {
+        return;
+    }
     install_hook_atomic_locked(fn, detour, real_slot);
 }
 

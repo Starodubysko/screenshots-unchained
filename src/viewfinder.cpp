@@ -159,10 +159,12 @@ uint32_t bytes_per_pixel(reshade::api::format fmt) {
     return (fmt == reshade::api::format::r16g16b16a16_float) ? 8u : 4u;
 }
 
-void release_gpu_locked(reshade::api::command_queue *queue = nullptr) {
+void release_gpu_locked(reshade::api::command_queue *queue = nullptr, bool wait_queue = true) {
     reshade::api::device *dev = g_gpu.dev;
     if (dev != nullptr) {
-        reshade::api::command_queue *q = (queue != nullptr) ? queue : g_gpu.queue;
+        reshade::api::command_queue *q = wait_queue
+            ? ((queue != nullptr) ? queue : g_gpu.queue)
+            : nullptr;
         if (q != nullptr && (g_gpu.ready || !g_gpu.back_rtvs.empty() || g_gpu.scratch_res.handle != 0)) {
             q->wait_idle();
         }
@@ -186,10 +188,12 @@ void release_gpu_locked(reshade::api::command_queue *queue = nullptr) {
 
 void mark_gpu_failed_locked(
     reshade::api::device *dev,
+    reshade::api::swapchain *sc,
     const reshade::api::resource_desc &bb,
     ViewfinderInitError err) {
     release_gpu_locked(g_gpu.queue);
     g_gpu.dev = dev;
+    g_gpu.swapchain = sc;
     g_gpu.width = bb.texture.width;
     g_gpu.height = bb.texture.height;
     g_gpu.back_format = bb.texture.format;
@@ -254,7 +258,7 @@ bool ensure_gpu_locked(
         memory_heap::default_, resource_usage::copy_dest | resource_usage::shader_resource);
     if (!dev->create_resource(scratch_desc, nullptr, resource_usage::shader_resource, &g_gpu.scratch_res) ||
         !dev->create_resource_view(g_gpu.scratch_res, resource_usage::shader_resource, resource_view_desc(typed), &g_gpu.scratch_srv)) {
-        mark_gpu_failed_locked(dev, bb, ViewfinderInitError::ScratchAlloc);
+        mark_gpu_failed_locked(dev, sc, bb, ViewfinderInitError::ScratchAlloc);
         SU_WARN("failed to allocate viewfinder scratch resource");
         return false;
     }
@@ -265,7 +269,7 @@ bool ensure_gpu_locked(
         const resource_desc bn_desc(512, 256, 1, 1, format::r8g8b8a8_unorm, 1, memory_heap::default_, resource_usage::shader_resource);
         if (!dev->create_resource(bn_desc, &bn_init, resource_usage::shader_resource, &g_gpu.blue_noise_res) ||
             !dev->create_resource_view(g_gpu.blue_noise_res, resource_usage::shader_resource, resource_view_desc(format::r8g8b8a8_unorm), &g_gpu.blue_noise_srv)) {
-            mark_gpu_failed_locked(dev, bb, ViewfinderInitError::BlueNoiseAlloc);
+            mark_gpu_failed_locked(dev, sc, bb, ViewfinderInitError::BlueNoiseAlloc);
             return false;
         }
     } else {
@@ -274,7 +278,7 @@ bool ensure_gpu_locked(
         const resource_desc bn_desc(1, 1, 1, 1, format::r8g8b8a8_unorm, 1, memory_heap::default_, resource_usage::shader_resource);
         if (!dev->create_resource(bn_desc, &bn_init, resource_usage::shader_resource, &g_gpu.blue_noise_res) ||
             !dev->create_resource_view(g_gpu.blue_noise_res, resource_usage::shader_resource, resource_view_desc(format::r8g8b8a8_unorm), &g_gpu.blue_noise_srv)) {
-            mark_gpu_failed_locked(dev, bb, ViewfinderInitError::BlueNoiseAlloc);
+            mark_gpu_failed_locked(dev, sc, bb, ViewfinderInitError::BlueNoiseAlloc);
             return false;
         }
     }
@@ -283,14 +287,14 @@ bool ensure_gpu_locked(
     params[0] = descriptor_range{0, 0, 0, 2, shader_stage::pixel, 1, descriptor_type::shader_resource_view};
     params[1] = constant_range{0, 0, 0, static_cast<uint32_t>(sizeof(ViewfinderCB) / 4u), shader_stage::pixel};
     if (!dev->create_pipeline_layout(2, params, &g_gpu.layout)) {
-        mark_gpu_failed_locked(dev, bb, ViewfinderInitError::Layout);
+        mark_gpu_failed_locked(dev, sc, bb, ViewfinderInitError::Layout);
         return false;
     }
 
     if (!gpu::create_fullscreen_pipeline(dev, g_gpu.layout, typed, kPSViewfinderHDR10, sizeof(kPSViewfinderHDR10), g_gpu.pipe_hdr10) ||
         !gpu::create_fullscreen_pipeline(dev, g_gpu.layout, typed, kPSViewfinderScRGB, sizeof(kPSViewfinderScRGB), g_gpu.pipe_scrgb) ||
         !gpu::create_fullscreen_pipeline(dev, g_gpu.layout, typed, kPSViewfinderSdrRepair, sizeof(kPSViewfinderSdrRepair), g_gpu.pipe_sdr_repair)) {
-        mark_gpu_failed_locked(dev, bb, ViewfinderInitError::Pipeline);
+        mark_gpu_failed_locked(dev, sc, bb, ViewfinderInitError::Pipeline);
         SU_WARN("failed to create viewfinder graphics pipelines");
         return false;
     }
@@ -399,6 +403,7 @@ void sync_imgui_overlay_locked(reshade::api::effect_runtime *rt, int desired_mod
             float saved_br = 203.0f;
             reshade::get_config_value(rt, kConfigSection, "SavedOverlayCS", saved_cs);
             reshade::get_config_value(rt, kConfigSection, "SavedOverlayBrightness", saved_br);
+            sanitize_saved_overlay_style(saved_cs, saved_br);
             reshade::set_config_value(rt, "STYLE", "HdrOverlayOverwriteColorSpaceTo", saved_cs);
             reshade::set_config_value(rt, "STYLE", "HdrOverlayBrightness", saved_br);
             reshade::set_config_value(rt, kConfigSection, "OverlayPatched", false);
@@ -415,11 +420,18 @@ void sync_imgui_overlay_locked(reshade::api::effect_runtime *rt, int desired_mod
         int orig_cs = 0;
         reshade::get_config_value(rt, "STYLE", "HdrOverlayOverwriteColorSpaceTo", orig_cs);
         reshade::get_config_value(rt, "STYLE", "HdrOverlayBrightness", saved_br);
+        sanitize_saved_overlay_style(orig_cs, saved_br);
         reshade::set_config_value(rt, kConfigSection, "SavedOverlayCS", orig_cs);
         reshade::set_config_value(rt, kConfigSection, "SavedOverlayBrightness", saved_br);
         reshade::set_config_value(rt, kConfigSection, "OverlayPatched", true);
     } else {
+        int saved_cs = 0;
+        reshade::get_config_value(rt, kConfigSection, "SavedOverlayCS", saved_cs);
         reshade::get_config_value(rt, kConfigSection, "SavedOverlayBrightness", saved_br);
+        if (sanitize_saved_overlay_style(saved_cs, saved_br)) {
+            reshade::set_config_value(rt, kConfigSection, "SavedOverlayCS", saved_cs);
+            reshade::set_config_value(rt, kConfigSection, "SavedOverlayBrightness", saved_br);
+        }
     }
 
     if (desired_mode == 1) {
@@ -600,30 +612,33 @@ WorkDecision evaluate_frame_locked(reshade::api::swapchain *sc) {
     return d;
 }
 
-void run_pass_outside_effects_locked(
+bool run_pass_outside_effects_locked(
     reshade::api::command_queue *queue,
     reshade::api::swapchain *sc,
     reshade::api::resource back_buffer,
-    reshade::api::pipeline pipe,
-    uint32_t repair_mode) {
+    const WorkDecision &d) {
     using namespace reshade::api;
     if (queue == nullptr || sc == nullptr || back_buffer.handle == 0) {
-        return;
+        return false;
     }
     device *dev = sc->get_device();
     if (!ensure_gpu_locked(dev, queue, sc, back_buffer)) {
-        return;
+        return false;
     }
 
     const resource_view rtv = get_or_create_back_rtv_locked(dev, back_buffer);
     if (rtv.handle == 0) {
-        return;
+        return false;
     }
 
     command_list *cmd = queue->get_immediate_command_list();
     if (cmd == nullptr) {
-        return;
+        return false;
     }
+    // Select pipeline after ensure_gpu_locked so a GPU reinit never binds a destroyed pipeline handle.
+    const pipeline pipe = d.run_hdr_vf
+        ? (d.is_scrgb ? g_gpu.pipe_scrgb : g_gpu.pipe_hdr10)
+        : g_gpu.pipe_sdr_repair;
     auto *d3d11_ctx = (dev->get_api() == device_api::d3d11)
         ? reinterpret_cast<ID3D11DeviceContext *>(cmd->get_native())
         : nullptr;
@@ -632,11 +647,12 @@ void run_pass_outside_effects_locked(
         guard.capture(d3d11_ctx);
     }
 
-    draw_fullscreen_pass_locked(cmd, back_buffer, rtv, pipe, resource_usage::present, repair_mode);
+    draw_fullscreen_pass_locked(cmd, back_buffer, rtv, pipe, resource_usage::present, d.run_hdr_vf ? 0u : d.repair_mode);
 
     if (d3d11_ctx != nullptr) {
         guard.restore(d3d11_ctx);
     }
+    return true;
 }
 
 bool has_any_techniques(reshade::api::effect_runtime *rt) {
@@ -709,11 +725,12 @@ void on_viewfinder_destroy_runtime(reshade::api::effect_runtime *runtime) {
     std::lock_guard<std::mutex> lock(g_vf_mutex);
     if (runtime == g_overlay_runtime) {
         sync_imgui_overlay_locked(runtime, 0);
-    }
-    if (g_runtime == nullptr || (runtime != nullptr && runtime->get_device() == g_gpu.dev)) {
-        release_gpu_locked(g_gpu.queue);
+        g_overlay_runtime = nullptr;
     }
     g_runtimes.erase(std::remove(g_runtimes.begin(), g_runtimes.end(), runtime), g_runtimes.end());
+    if (runtime == g_runtime || g_runtime == nullptr || g_runtimes.empty()) {
+        release_gpu_locked(g_gpu.queue);
+    }
     if (runtime == g_runtime) {
         g_runtime = g_runtimes.empty() ? nullptr : g_runtimes.back();
         g_runtime_sc = nullptr;
@@ -734,6 +751,9 @@ void on_viewfinder_destroy_swapchain(reshade::api::swapchain *sc, bool resize) {
     }
     if (!resize && matches_runtime) {
         g_runtime_sc = nullptr;
+        g_tel_active.store(false, std::memory_order_relaxed);
+        g_tel_sdr_repair.store(false, std::memory_order_relaxed);
+        g_tel_shader_path.store(static_cast<int>(ViewfinderShaderPath::None), std::memory_order_relaxed);
     }
     g_frame_decision_idx = 0;
     release_gpu_locked(g_gpu.queue);
@@ -755,7 +775,7 @@ void on_viewfinder_destroy_device(reshade::api::device *dev) {
     }
     std::lock_guard<std::mutex> lock(g_vf_mutex);
     if (dev == g_gpu.dev) {
-        release_gpu_locked(nullptr);
+        release_gpu_locked(nullptr, false);
     }
 }
 
@@ -763,6 +783,8 @@ void on_viewfinder_present(reshade::api::command_queue *queue, reshade::api::swa
     if (sc == nullptr || sc->get_back_buffer_count() == 0) {
         return;
     }
+
+    poll_borderless_emulation_health(sc);
 
     uint64_t frame_idx = 0;
     {
@@ -824,8 +846,8 @@ void on_viewfinder_present(reshade::api::command_queue *queue, reshade::api::swa
     if (!will_run_effects && is_primary_sc && g_runtime != nullptr &&
         g_runtime->get_effects_state() && has_any_techniques(g_runtime)) {
         poll_hotkey_once_this_frame_locked(g_runtime);
-        // Defer EXR+Z capture to finish_effects so Generic Depth refreshes its depth copy for this frame even with 0 active shaders.
-        if (wants_exr_depth_capture(sc, d.back_buffer)) {
+        // Defer depth capture to finish_effects so Generic Depth refreshes its depth copy for this frame even with 0 active shaders.
+        if (wants_depth_capture(sc, d.back_buffer)) {
             will_run_effects = true;
         }
     }
@@ -838,7 +860,7 @@ void on_viewfinder_present(reshade::api::command_queue *queue, reshade::api::swa
         if (!will_run_effects) {
             poll_hotkey_once_this_frame_locked(g_runtime);
             DepthCaptureStatus depth_status = DepthCaptureStatus::Off;
-            const reshade::api::resource depth_res = prepare_exr_depth_copy(g_runtime, queue, nullptr, sc, d.back_buffer, false, effects_ran, depth_status);
+            const reshade::api::resource depth_res = prepare_depth_copy(g_runtime, queue, nullptr, sc, d.back_buffer, false, effects_ran, depth_status);
             consume_capture_if_requested(queue, nullptr, sc, d.back_buffer, reshade::api::resource_usage::present, frame_idx, depth_res, depth_status);
             g_tel_exec_path.store(static_cast<int>(ViewfinderExecPath::Present), std::memory_order_relaxed);
             g_done_this_frame = true;
@@ -852,12 +874,13 @@ void on_viewfinder_present(reshade::api::command_queue *queue, reshade::api::swa
     if (!will_run_effects) {
         poll_hotkey_once_this_frame_locked(g_runtime);
         DepthCaptureStatus depth_status = DepthCaptureStatus::Off;
-        const reshade::api::resource depth_res = prepare_exr_depth_copy(g_runtime, queue, nullptr, sc, d.back_buffer, false, effects_ran, depth_status);
+        const reshade::api::resource depth_res = prepare_depth_copy(g_runtime, queue, nullptr, sc, d.back_buffer, false, effects_ran, depth_status);
         consume_capture_if_requested(queue, nullptr, sc, d.back_buffer, reshade::api::resource_usage::present, frame_idx, depth_res, depth_status);
-        const reshade::api::pipeline pipe = d.run_hdr_vf
-            ? (d.is_scrgb ? g_gpu.pipe_scrgb : g_gpu.pipe_hdr10)
-            : g_gpu.pipe_sdr_repair;
-        run_pass_outside_effects_locked(queue, sc, d.back_buffer, pipe, d.run_hdr_vf ? 0u : d.repair_mode);
+        if (!run_pass_outside_effects_locked(queue, sc, d.back_buffer, d)) {
+            g_tel_active.store(false, std::memory_order_relaxed);
+            g_tel_sdr_repair.store(false, std::memory_order_relaxed);
+            g_tel_shader_path.store(static_cast<int>(ViewfinderShaderPath::None), std::memory_order_relaxed);
+        }
         g_tel_exec_path.store(static_cast<int>(ViewfinderExecPath::Present), std::memory_order_relaxed);
         g_done_this_frame = true;
         if (g_runtime == nullptr) {
@@ -905,7 +928,7 @@ void on_viewfinder_finish_effects(
         : evaluate_frame_locked(g_runtime_sc);
 
     DepthCaptureStatus depth_status = DepthCaptureStatus::Off;
-    const reshade::api::resource depth_res = prepare_exr_depth_copy(
+    const reshade::api::resource depth_res = prepare_depth_copy(
         runtime, runtime->get_command_queue(), cmd, g_runtime_sc, back_buffer, true, g_effects_began_frame == g_frame_index, depth_status);
     consume_capture_if_requested(
         runtime->get_command_queue(),
@@ -918,19 +941,24 @@ void on_viewfinder_finish_effects(
         depth_status);
 
     bool drew_viewfinder = false;
-    if ((d.run_hdr_vf || d.run_sdr_repair) &&
-        ensure_gpu_locked(runtime->get_device(), runtime->get_command_queue(), g_runtime_sc, back_buffer)) {
-        const reshade::api::pipeline pipe = d.run_hdr_vf
-            ? (d.is_scrgb ? g_gpu.pipe_scrgb : g_gpu.pipe_hdr10)
-            : g_gpu.pipe_sdr_repair;
-        draw_fullscreen_pass_locked(
-            cmd,
-            back_buffer,
-            rtv,
-            pipe,
-            reshade::api::resource_usage::render_target,
-            d.run_hdr_vf ? 0u : d.repair_mode);
-        drew_viewfinder = true;
+    if (d.run_hdr_vf || d.run_sdr_repair) {
+        if (ensure_gpu_locked(runtime->get_device(), runtime->get_command_queue(), g_runtime_sc, back_buffer)) {
+            const reshade::api::pipeline pipe = d.run_hdr_vf
+                ? (d.is_scrgb ? g_gpu.pipe_scrgb : g_gpu.pipe_hdr10)
+                : g_gpu.pipe_sdr_repair;
+            draw_fullscreen_pass_locked(
+                cmd,
+                back_buffer,
+                rtv,
+                pipe,
+                reshade::api::resource_usage::render_target,
+                d.run_hdr_vf ? 0u : d.repair_mode);
+            drew_viewfinder = true;
+        } else {
+            g_tel_active.store(false, std::memory_order_relaxed);
+            g_tel_sdr_repair.store(false, std::memory_order_relaxed);
+            g_tel_shader_path.store(static_cast<int>(ViewfinderShaderPath::None), std::memory_order_relaxed);
+        }
     }
     if (depth_res.handle != 0 && !drew_viewfinder) {
         const auto bb_desc = runtime->get_device()->get_resource_desc(back_buffer);
@@ -965,20 +993,22 @@ void on_viewfinder_overlay(reshade::api::effect_runtime *runtime) {
     }
     poll_hotkey_once_this_frame_locked(runtime);
     const reshade::api::resource bb = runtime->get_current_back_buffer();
+    if (bb.handle == 0) {
+        return;
+    }
     const WorkDecision d = (g_frame_decision_idx == g_frame_index)
         ? g_frame_decision
         : evaluate_frame_locked(g_runtime_sc);
 
     DepthCaptureStatus depth_status = DepthCaptureStatus::Off;
-    const reshade::api::resource depth_res = prepare_exr_depth_copy(
+    const reshade::api::resource depth_res = prepare_depth_copy(
         runtime, queue, nullptr, g_runtime_sc, bb, false, g_effects_began_frame == g_frame_index, depth_status);
     consume_capture_if_requested(queue, nullptr, g_runtime_sc, bb, reshade::api::resource_usage::present, g_frame_index, depth_res, depth_status);
     if ((d.run_hdr_vf || d.run_sdr_repair) &&
-        ensure_gpu_locked(g_runtime_sc->get_device(), queue, g_runtime_sc, bb)) {
-        const reshade::api::pipeline pipe = d.run_hdr_vf
-            ? (d.is_scrgb ? g_gpu.pipe_scrgb : g_gpu.pipe_hdr10)
-            : g_gpu.pipe_sdr_repair;
-        run_pass_outside_effects_locked(queue, g_runtime_sc, bb, pipe, d.run_hdr_vf ? 0u : d.repair_mode);
+        !run_pass_outside_effects_locked(queue, g_runtime_sc, bb, d)) {
+        g_tel_active.store(false, std::memory_order_relaxed);
+        g_tel_sdr_repair.store(false, std::memory_order_relaxed);
+        g_tel_shader_path.store(static_cast<int>(ViewfinderShaderPath::None), std::memory_order_relaxed);
     }
     g_tel_exec_path.store(static_cast<int>(ViewfinderExecPath::OverlayFallback), std::memory_order_relaxed);
     g_done_this_frame = true;

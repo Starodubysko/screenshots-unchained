@@ -10,6 +10,7 @@ enum class CaptureOutcome : int {
     None = 0,
     Ok,
     OkSdrCopyFailed,
+    OkDepthCopyFailed,
     Failed,
     DroppedQueueFull,
     CanceledClosed,
@@ -32,6 +33,7 @@ enum class CaptureErrorStage : int {
     EncodeInvalidInput,
     EncodeOom,
     EncodeSdrCopy,
+    EncodeDepthCopy,
 };
 
 enum class DepthCaptureStatus : int {
@@ -43,6 +45,7 @@ enum class DepthCaptureStatus : int {
     PipelineInit,
     StagingAlloc,
     MapFailed,
+    EncodeFailed,
 };
 
 struct CaptureTelemetry {

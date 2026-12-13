@@ -19,8 +19,10 @@ std::atomic<uint32_t> g_detour_depth{0};
 namespace {
 
 std::unordered_set<void *> g_hooked_targets;
+std::unordered_set<void *> g_disabled_targets;
 std::atomic<size_t> g_hooked_target_count{0};
-HMODULE g_self_hmodule = nullptr;
+std::atomic<bool> g_hooks_removing{false};
+std::atomic<HMODULE> g_self_hmodule{nullptr};
 
 std::atomic<bool> g_loaded_from_dllmain{false};
 std::atomic<uint32_t> g_fg_flags{kFgNone};
@@ -189,18 +191,23 @@ constexpr uint32_t kAdapterTypeSoftwareDevice = 1u << 2;
 constexpr uint32_t kAdapterTypeIndirectDisplay = 1u << 6;
 
 bool is_non_physical_wddm_adapter(LUID luid) {
-    static std::once_flag d3dkmt_once;
-    static PFN_D3DKMTOpenAdapterFromLuid fn_open = nullptr;
-    static PFN_D3DKMTQueryAdapterInfo fn_query = nullptr;
-    static PFN_D3DKMTCloseAdapter fn_close = nullptr;
-    std::call_once(d3dkmt_once, [] {
+    static std::atomic<PFN_D3DKMTOpenAdapterFromLuid> fn_open_a{nullptr};
+    static std::atomic<PFN_D3DKMTQueryAdapterInfo> fn_query_a{nullptr};
+    static std::atomic<PFN_D3DKMTCloseAdapter> fn_close_a{nullptr};
+    auto fn_open = fn_open_a.load(std::memory_order_acquire);
+    auto fn_query = fn_query_a.load(std::memory_order_acquire);
+    auto fn_close = fn_close_a.load(std::memory_order_acquire);
+    if (fn_open == nullptr || fn_query == nullptr || fn_close == nullptr) {
         // Resolve dynamically from already-loaded gdi32.dll to avoid adding a static GDI import.
         if (HMODULE gdi = GetModuleHandleW(L"gdi32.dll")) {
             fn_open = reinterpret_cast<PFN_D3DKMTOpenAdapterFromLuid>(GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid"));
             fn_query = reinterpret_cast<PFN_D3DKMTQueryAdapterInfo>(GetProcAddress(gdi, "D3DKMTQueryAdapterInfo"));
             fn_close = reinterpret_cast<PFN_D3DKMTCloseAdapter>(GetProcAddress(gdi, "D3DKMTCloseAdapter"));
+            fn_open_a.store(fn_open, std::memory_order_release);
+            fn_query_a.store(fn_query, std::memory_order_release);
+            fn_close_a.store(fn_close, std::memory_order_release);
         }
-    });
+    }
     if (fn_open == nullptr || fn_query == nullptr || fn_close == nullptr) {
         return false;
     }
@@ -244,16 +251,35 @@ void record_mh_error(MH_STATUS st) {
     }
 }
 
+bool is_hooks_removing() noexcept {
+    return g_hooks_removing.load(std::memory_order_acquire);
+}
+
 bool is_target_hooked_locked(void *target) {
     return g_hooked_targets.count(target) != 0;
 }
 
+bool try_reuse_existing_hook_locked(void *target) {
+    if (g_disabled_targets.count(target) == 0) {
+        return true;
+    }
+    const MH_STATUS en = MH_EnableHook(target);
+    if (en == MH_OK || en == MH_ERROR_ENABLED) {
+        g_disabled_targets.erase(target);
+        return true;
+    }
+    record_mh_error(en);
+    return false;
+}
+
 void register_hook_target_locked(void *target) {
     g_hooked_targets.insert(target);
+    g_disabled_targets.erase(target);
     g_hooked_target_count.store(g_hooked_targets.size(), std::memory_order_release);
 }
 
 bool unregister_hook_target_locked(void *target) {
+    g_disabled_targets.erase(target);
     if (g_hooked_targets.erase(target) == 0) {
         return false;
     }
@@ -290,7 +316,9 @@ std::wstring caller_filename(void *address) {
 }
 
 bool is_game_directory_caller(HMODULE caller) {
-    if (caller == nullptr || caller == g_self_hmodule || caller == reshade::internal::get_reshade_module_handle()) {
+    if (caller == nullptr ||
+        caller == g_self_hmodule.load(std::memory_order_acquire) ||
+        caller == reshade::internal::get_reshade_module_handle()) {
         return false;
     }
     if (caller == GetModuleHandleW(nullptr)) {
@@ -299,7 +327,14 @@ bool is_game_directory_caller(HMODULE caller) {
     std::call_once(g_game_dir_once, [] {
         const std::wstring exe = module_path_w(nullptr);
         if (!exe.empty()) {
-            g_game_dir_lower = lowercase_w(std::filesystem::path(exe).parent_path().wstring());
+            g_game_dir_lower = std::filesystem::path(exe).parent_path().wstring();
+            while (g_game_dir_lower.size() > 1u &&
+                   (g_game_dir_lower.back() == L'\\' || g_game_dir_lower.back() == L'/')) {
+                if (g_game_dir_lower.size() == 3u && g_game_dir_lower[1] == L':') {
+                    break;
+                }
+                g_game_dir_lower.pop_back();
+            }
         }
     });
     if (g_game_dir_lower.empty()) {
@@ -309,13 +344,32 @@ bool is_game_directory_caller(HMODULE caller) {
     if (full.empty()) {
         return false;
     }
-    const std::wstring parent = lowercase_w(std::filesystem::path(full).parent_path().wstring());
+    const std::wstring parent = std::filesystem::path(full).parent_path().wstring();
     const std::wstring fname = lowercase_w(std::filesystem::path(full).filename().wstring());
+    // Exempt ReShade add-ons, graphics proxy DLLs and NVIDIA Streamline/NGX modules from Hide NVAPI.
     if (fname.ends_with(L".addon64") || fname.ends_with(L".addon") ||
-        fname == L"dxgi.dll" || fname == L"d3d11.dll" || fname == L"d3d12.dll") {
+        fname == L"dxgi.dll" || fname == L"d3d11.dll" || fname == L"d3d12.dll" ||
+        (fname.starts_with(L"sl.") && fname.ends_with(L".dll")) ||
+        (fname.starts_with(L"nvngx_") && fname.ends_with(L".dll"))) {
         return false;
     }
-    return parent == g_game_dir_lower || parent.starts_with(g_game_dir_lower + L"\\");
+    if (parent.size() < g_game_dir_lower.size()) {
+        return false;
+    }
+    if (CompareStringOrdinal(
+            parent.c_str(), static_cast<int>(g_game_dir_lower.size()),
+            g_game_dir_lower.c_str(), static_cast<int>(g_game_dir_lower.size()),
+            TRUE) != CSTR_EQUAL) {
+        return false;
+    }
+    if (parent.size() == g_game_dir_lower.size()) {
+        return true;
+    }
+    if (g_game_dir_lower.back() == L'\\' || g_game_dir_lower.back() == L'/') {
+        return true;
+    }
+    const wchar_t sep = parent[g_game_dir_lower.size()];
+    return sep == L'\\' || sep == L'/';
 }
 
 bool is_dxgi_api(reshade::api::swapchain *sc) {
@@ -415,8 +469,11 @@ void refresh_adapter_topology_from_factory(IDXGIFactory1 *factory) {
     bool saw_zero_out_hw = false;
     bool saw_nonzero_out_hw = false;
 
-    IDXGIAdapter1 *adapter = nullptr;
-    for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
+    for (UINT a = 0; ; ++a) {
+        IDXGIAdapter1 *adapter = nullptr;
+        if (FAILED(factory->EnumAdapters1(a, &adapter)) || adapter == nullptr) {
+            break;
+        }
         DXGI_ADAPTER_DESC1 desc{};
         const bool have_desc = SUCCEEDED(adapter->GetDesc1(&desc));
         const bool is_non_physical = !have_desc ||
@@ -425,8 +482,11 @@ void refresh_adapter_topology_from_factory(IDXGIFactory1 *factory) {
                                      desc.VendorId == 0u ||
                                      is_non_physical_wddm_adapter(desc.AdapterLuid);
         uint32_t out_count = 0;
-        IDXGIOutput *output = nullptr;
-        for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
+        for (UINT o = 0; ; ++o) {
+            IDXGIOutput *output = nullptr;
+            if (FAILED(adapter->EnumOutputs(o, &output)) || output == nullptr) {
+                break;
+            }
             ++out_count;
             output->Release();
         }
@@ -473,7 +533,7 @@ void install_early_hooks(bool allow_load_library) {
         hooks::install_dxgi_output_hook(allow_load_library);
         hooks::install_display_config_hook(allow_load_library);
     }
-    if (nv_avail && (s.spoof_nvapi || s.hide_nvapi)) {
+    if (nv_avail && (s.spoof_nvapi || s.hide_nvapi) && !hooks::is_non_nvidia_active_gpu()) {
         hooks::install_nvapi_hook(allow_load_library);
     }
 }
@@ -482,9 +542,12 @@ void remove_hooks() {
     std::vector<void *> targets;
     {
         std::lock_guard<std::mutex> lock(hooks::g_hook_mutex);
+        // Block concurrent hook installation while draining active detours.
+        hooks::g_hooks_removing.store(true, std::memory_order_release);
         targets.assign(hooks::g_hooked_targets.begin(), hooks::g_hooked_targets.end());
         for (void *t : targets) {
             MH_DisableHook(t);
+            hooks::g_disabled_targets.insert(t);
         }
     }
 
@@ -506,6 +569,7 @@ void remove_hooks() {
                 MH_RemoveHook(t);
             }
             hooks::g_hooked_targets.clear();
+            hooks::g_disabled_targets.clear();
             hooks::g_hooked_target_count.store(0, std::memory_order_release);
             hooks::reset_dxgi_hook_state_locked();
             hooks::reset_nvapi_hook_state_locked();
@@ -514,6 +578,7 @@ void remove_hooks() {
         hooks::clear_dxgi_hook_flags_locked();
         hooks::clear_nvapi_hook_flags_locked();
         hooks::clear_swapchain_hook_flags_locked();
+        hooks::g_hooks_removing.store(false, std::memory_order_release);
     }
 
     hooks::release_swapchain_runtime_state();
@@ -553,7 +618,7 @@ bool is_loaded_from_dllmain() {
 }
 
 void set_self_module(HMODULE mod) {
-    hooks::g_self_hmodule = mod;
+    hooks::g_self_hmodule.store(mod, std::memory_order_release);
 }
 
 bool is_native_hdr_display() {

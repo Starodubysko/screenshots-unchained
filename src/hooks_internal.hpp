@@ -45,7 +45,9 @@ struct DetourGuard {
 };
 
 void record_mh_error(MH_STATUS st);
+bool is_hooks_removing() noexcept;
 bool is_target_hooked_locked(void *target);
+bool try_reuse_existing_hook_locked(void *target);
 void register_hook_target_locked(void *target);
 bool unregister_hook_target_locked(void *target);
 bool is_non_nvidia_active_gpu() noexcept;
@@ -59,11 +61,11 @@ bool install_hook_atomic_locked(
     if (out_newly_installed != nullptr) {
         *out_newly_installed = false;
     }
-    if (target == nullptr || detour == nullptr) {
+    if (target == nullptr || detour == nullptr || is_hooks_removing()) {
         return false;
     }
     if (is_target_hooked_locked(target)) {
-        return true;
+        return try_reuse_existing_hook_locked(target);
     }
     Fn orig = nullptr;
     const MH_STATUS cr = MH_CreateHook(

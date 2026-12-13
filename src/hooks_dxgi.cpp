@@ -14,11 +14,15 @@ std::atomic<uint32_t> g_dc_set_blocked{0};
 
 using PFN_GetDesc1 = HRESULT(STDMETHODCALLTYPE *)(IDXGIOutput6 *, DXGI_OUTPUT_DESC1 *);
 std::atomic<PFN_GetDesc1> real_GetDesc1{nullptr};
+thread_local bool t_bypass_getdesc1_spoof = false;
 
 HRESULT STDMETHODCALLTYPE hook_GetDesc1(IDXGIOutput6 *self, DXGI_OUTPUT_DESC1 *desc) {
     DetourGuard guard;
-    void *const ret = _ReturnAddress();
     const PFN_GetDesc1 orig = real_GetDesc1.load(std::memory_order_acquire);
+    if (t_bypass_getdesc1_spoof) {
+        return orig ? orig(self, desc) : E_FAIL;
+    }
+    void *const ret = _ReturnAddress();
     const HRESULT hr = orig ? orig(self, desc) : E_FAIL;
     const uint32_t n = ++g_getdesc1_calls;
 
@@ -93,7 +97,7 @@ LONG WINAPI hook_DisplayConfigGetDeviceInfo(DcHeader *packet) {
     if (packet->type == kDcGetAdvancedColorInfo && packet->size >= sizeof(DcAdvancedColorInfo)) {
         g_dc_v1_calls.fetch_add(1u, std::memory_order_relaxed);
         auto *info = reinterpret_cast<DcAdvancedColorInfo *>(packet);
-        if ((info->value & 0x7u) == 0x3u) {
+        if ((info->value & 0xFu) == 0x3u) {
             return result;
         }
         if (logged_v1++ < 4) {
@@ -161,12 +165,30 @@ void install_dxgi_output_hook(bool allow_load_library) {
 
     refresh_adapter_topology_from_factory(factory);
 
+    const HMONITOR primary_mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     IDXGIOutput6 *output6 = nullptr;
-    IDXGIAdapter1 *adapter = nullptr;
-    for (UINT a = 0; output6 == nullptr && factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
-        IDXGIOutput *output = nullptr;
-        for (UINT o = 0; output6 == nullptr && adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
-            output->QueryInterface(__uuidof(IDXGIOutput6), reinterpret_cast<void **>(&output6));
+    IDXGIOutput6 *fallback_output6 = nullptr;
+    for (UINT a = 0; output6 == nullptr; ++a) {
+        IDXGIAdapter1 *adapter = nullptr;
+        if (FAILED(factory->EnumAdapters1(a, &adapter)) || adapter == nullptr) {
+            break;
+        }
+        for (UINT o = 0; output6 == nullptr; ++o) {
+            IDXGIOutput *output = nullptr;
+            if (FAILED(adapter->EnumOutputs(o, &output)) || output == nullptr) {
+                break;
+            }
+            IDXGIOutput6 *cand = nullptr;
+            if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput6), reinterpret_cast<void **>(&cand))) && cand != nullptr) {
+                DXGI_OUTPUT_DESC od{};
+                if (primary_mon != nullptr && SUCCEEDED(output->GetDesc(&od)) && od.Monitor == primary_mon) {
+                    output6 = cand;
+                } else if (fallback_output6 == nullptr) {
+                    fallback_output6 = cand;
+                } else {
+                    cand->Release();
+                }
+            }
             output->Release();
         }
         adapter->Release();
@@ -174,12 +196,19 @@ void install_dxgi_output_hook(bool allow_load_library) {
     factory->Release();
 
     if (output6 == nullptr) {
+        output6 = fallback_output6;
+        fallback_output6 = nullptr;
+    } else if (fallback_output6 != nullptr) {
+        fallback_output6->Release();
+    }
+
+    if (output6 == nullptr) {
         SU_WARN("no IDXGIOutput6 available for hook");
         return;
     }
 
     DXGI_OUTPUT_DESC1 init_desc{};
-    if (SUCCEEDED(output6->GetDesc1(&init_desc))) {
+    if (SUCCEEDED(call_real_get_desc1(output6, &init_desc))) {
         update_real_display_metrics(init_desc, false);
     }
 
@@ -238,10 +267,10 @@ void install_display_config_hook(bool allow_load_library) {
             &newly_get);
         if (ok_get) {
             g_display_config_hooked.store(true, std::memory_order_release);
-        }
-        if (target_set != nullptr) {
-            if (install_hook_atomic_locked(target_set, &hook_DisplayConfigSetDeviceInfo, real_DisplayConfigSetDeviceInfo)) {
-                g_dc_set_hooked.store(true, std::memory_order_release);
+            if (target_set != nullptr) {
+                if (install_hook_atomic_locked(target_set, &hook_DisplayConfigSetDeviceInfo, real_DisplayConfigSetDeviceInfo)) {
+                    g_dc_set_hooked.store(true, std::memory_order_release);
+                }
             }
         }
     }
@@ -279,8 +308,13 @@ HRESULT call_real_get_desc1(IDXGIOutput6 *out6, DXGI_OUTPUT_DESC1 *desc) {
     if (out6 == nullptr || desc == nullptr) {
         return E_INVALIDARG;
     }
-    const PFN_GetDesc1 orig = real_GetDesc1.load(std::memory_order_acquire);
-    return orig ? orig(out6, desc) : out6->GetDesc1(desc);
+    // Dispatch through the COM vtable with spoof bypass so proxy IDXGIOutput6 wrappers stay safe.
+    struct BypassGuard {
+        bool prev;
+        BypassGuard() noexcept : prev(t_bypass_getdesc1_spoof) { t_bypass_getdesc1_spoof = true; }
+        ~BypassGuard() noexcept { t_bypass_getdesc1_spoof = prev; }
+    } bypass;
+    return out6->GetDesc1(desc);
 }
 
 } // namespace su::hooks

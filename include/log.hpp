@@ -25,14 +25,17 @@ inline bool exchange_reshade_alive(bool alive) {
 }
 
 inline void logf(reshade::log::level level, const char *fmt, ...) {
-    if (!is_reshade_alive()) {
+    if (!is_reshade_alive() || reshade::internal::get_reshade_module_handle() == nullptr) {
         return;
     }
-    char buf[1024];
+    char buf[1024] = {};
     va_list args;
     va_start(args, fmt);
-    std::vsnprintf(buf, sizeof(buf), fmt, args);
+    const int n = std::vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
+    if (n < 0) {
+        return;
+    }
     reshade::log::message(level, buf);
 }
 

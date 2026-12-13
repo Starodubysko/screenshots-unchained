@@ -36,7 +36,7 @@ struct CaptureEncodeOptions {
     ExrCompression exr_compression = ExrCompression::Piz;
     JxlQuality jxl_quality = JxlQuality::Balanced;
     ExrPrimaries exr_primaries = ExrPrimaries::Rec2020;
-    bool exr_include_depth = false;
+    bool include_depth = false;
     SdrCopyFormat sdr_copy_format = SdrCopyFormat::Png;
     SdrCopyDepth sdr_copy_depth = SdrCopyDepth::Bits8;
     ToneCurve tone_curve = ToneCurve::Neutral;
@@ -59,6 +59,9 @@ struct EncodeStats {
     uint32_t last_os_error = 0;
     std::filesystem::path written_primary_path;
     std::filesystem::path written_sdr_copy_path;
+    std::filesystem::path written_depth_path;
+    uint64_t depth_copy_bytes = 0;
+    std::string depth_copy_error;
     bool wrote_depth_z = false;
 };
 

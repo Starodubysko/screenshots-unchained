@@ -110,6 +110,7 @@ void on_init_runtime(reshade::api::effect_runtime *runtime) {
 }
 
 void on_destroy_runtime(reshade::api::effect_runtime *runtime) {
+    on_unchained_destroy_runtime(runtime);
     on_depth_destroy_runtime(runtime);
     on_viewfinder_destroy_runtime(runtime);
 }
@@ -118,13 +119,19 @@ void on_destroy_device(reshade::api::device *dev) {
     on_capture_destroy_device(dev);
     on_depth_destroy_device(dev);
     on_viewfinder_destroy_device(dev);
+    on_upgrade_destroy_device(dev);
     record_device_destroy();
     std::lock_guard<std::mutex> lock(g_device_lifecycle_mutex);
     if (g_active_devices > 0) {
         --g_active_devices;
     }
-    if (g_active_devices == 0 && !is_loaded_from_dllmain()) {
-        remove_hooks();
+    if (g_active_devices == 0) {
+        if (!is_loaded_from_dllmain()) {
+            remove_hooks();
+        } else if (has_active_hooks()) {
+            // Pin before ReShade unloads the DLL so early-load detours never trap on unmapped pages.
+            pin_self_module();
+        }
     }
 }
 
@@ -136,8 +143,9 @@ bool on_create_swapchain(reshade::api::device_api api, reshade::api::swapchain_d
 }
 
 void on_init_swapchain(reshade::api::swapchain *sc, bool resize) {
+    const bool upgraded = on_upgrade_init_swapchain(sc, resize);
     on_display_init_swapchain(sc, resize);
-    if (on_upgrade_init_swapchain(sc, resize)) {
+    if (upgraded) {
         clear_swapchain_game_colorspace(sc);
     }
 }
@@ -201,6 +209,10 @@ DWORD WINAPI early_init_thread(LPVOID param) {
         ensure_settings_loaded(nullptr);
         // Avoid LoadLibrary during startup loader-lock contention with other proxy DLLs.
         install_early_hooks(false);
+        if (has_active_hooks()) {
+            // Pin before dropping our thread refcount so early-load hooks cannot unmap before device creation.
+            pin_self_module();
+        }
     }
     FreeLibraryAndExitThread(static_cast<HMODULE>(param), 0);
 }
@@ -234,7 +246,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID lpvReserved) {
         set_self_module(module);
         set_reshade_alive(true);
         if (!register_with_reshade()) {
-            if (GetProcAddress(reshade::internal::get_reshade_module_handle(), "ReShadeLogMessage") == nullptr) {
+            HMODULE rs_mod = reshade::internal::get_reshade_module_handle();
+            if (rs_mod == nullptr || GetProcAddress(rs_mod, "ReShadeLogMessage") == nullptr) {
                 return FALSE;
             }
             return TRUE;

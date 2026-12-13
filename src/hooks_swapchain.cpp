@@ -1,6 +1,7 @@
 #include "hooks_internal.hpp"
 #include "swapchain_upgrade.hpp"
 
+#include <algorithm>
 #include <array>
 #include <unordered_map>
 #include <unordered_set>
@@ -33,10 +34,13 @@ thread_local bool t_own_cs_call = false;
 thread_local bool t_own_fs_call = false;
 thread_local bool t_in_fs_window_op = false;
 
-struct FsWindowOpGuard {
-    FsWindowOpGuard() noexcept : prev(t_in_fs_window_op) { t_in_fs_window_op = true; }
-    ~FsWindowOpGuard() noexcept { t_in_fs_window_op = prev; }
+struct ScopedBoolFlag {
+    bool &flag;
     bool prev;
+    explicit ScopedBoolFlag(bool &f) noexcept : flag(f), prev(f) { flag = true; }
+    ~ScopedBoolFlag() noexcept { flag = prev; }
+    ScopedBoolFlag(const ScopedBoolFlag &) = delete;
+    ScopedBoolFlag &operator=(const ScopedBoolFlag &) = delete;
 };
 
 struct SwapchainColorState {
@@ -46,12 +50,25 @@ struct SwapchainColorState {
     bool ever_declared_scrgb = false;
 };
 
+enum class PendingFsAction : int {
+    None = 0,
+    EnterPassive,
+    EnterPassiveMatch,
+    BailoutNative,
+    BailoutFlipGuard,
+};
+
 struct EmulatedFullscreen {
     IDXGIOutput *output = nullptr;
     HWND hwnd = nullptr;
     LONG_PTR style = 0;
     LONG_PTR ex_style = 0;
     RECT rect = {};
+    ResizeLoopTracker resize_tracker{};
+    bool passive = false;
+    PendingFsAction pending_action = PendingFsAction::None;
+    uint32_t bailout_width = 0;
+    uint32_t bailout_height = 0;
 };
 
 std::mutex g_cs_mutex;
@@ -79,12 +96,45 @@ size_t g_next_get_fs_slot = 0;
 size_t g_next_resize_target_slot = 0;
 size_t g_next_get_output_slot = 0;
 
-std::unordered_map<void *, size_t> g_target_to_set_cs_slot;
-std::unordered_map<IDXGISwapChain *, size_t> g_sc_set_cs_slot;
-
 std::mutex g_fs_mutex;
 std::unordered_map<IDXGISwapChain *, EmulatedFullscreen> g_fs;
+std::unordered_set<IDXGISwapChain *> g_fs_passive_set;
+std::unordered_set<IDXGISwapChain *> g_fs_loop_blocked;
+std::unordered_set<IDXGISwapChain *> g_fs_flip_blocked;
 std::unordered_set<HWND> g_startup_fs_hwnds;
+std::atomic<bool> g_fs_loop_blocked_active{false};
+std::atomic<bool> g_fs_flip_blocked_active{false};
+std::atomic<bool> g_fs_guard_sets_nonempty{false};
+std::atomic<bool> g_fs_pending_work{false};
+
+void refresh_fs_flags_locked() {
+    bool any_pending = false;
+    for (const auto &[sc, st] : g_fs) {
+        (void)sc;
+        if (st.pending_action != PendingFsAction::None) {
+            any_pending = true;
+            break;
+        }
+    }
+    g_fs_pending_work.store(any_pending, std::memory_order_release);
+    g_fs_loop_blocked_active.store(!g_fs_loop_blocked.empty(), std::memory_order_release);
+    g_fs_flip_blocked_active.store(!g_fs_flip_blocked.empty(), std::memory_order_release);
+    g_fs_guard_sets_nonempty.store(!g_fs_loop_blocked.empty() || !g_fs_passive_set.empty(), std::memory_order_release);
+}
+
+void clear_guard_sets_locked() {
+    if (!g_fs_loop_blocked.empty() || !g_fs_passive_set.empty()) {
+        g_fs_loop_blocked.clear();
+        g_fs_passive_set.clear();
+        g_fs_loop_blocked_active.store(false, std::memory_order_release);
+        g_fs_guard_sets_nonempty.store(false, std::memory_order_release);
+    }
+}
+
+std::mutex g_watch_factory_mutex;
+IDXGIFactory1 *g_watch_factory = nullptr;
+
+IDXGIFactory1 *create_fresh_dxgi_factory();
 
 bool want_srgb_viewfinder() {
     return !is_native_hdr_display() && !get_hot_settings().debug_bypass_viewfinder;
@@ -123,7 +173,6 @@ HRESULT handle_check_color_space_support(
 }
 
 HRESULT handle_set_color_space1(
-    size_t slot,
     PFN_SetColorSpace1 orig,
     IDXGISwapChain3 *self,
     DXGI_COLOR_SPACE_TYPE cs) {
@@ -140,7 +189,6 @@ HRESULT handle_set_color_space1(
         if (cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
             st.ever_declared_scrgb = true;
         }
-        g_sc_set_cs_slot[key] = slot;
     }
     g_game_color_space.store(static_cast<int>(cs), std::memory_order_relaxed);
     const DXGI_COLOR_SPACE_TYPE real_cs = actual_label_for(cs);
@@ -178,10 +226,16 @@ IDXGIOutput *output_for_monitor(IDXGIFactory1 *factory, HMONITOR monitor) {
         return nullptr;
     }
     IDXGIOutput *found = nullptr;
-    IDXGIAdapter1 *adapter = nullptr;
-    for (UINT a = 0; found == nullptr && factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
-        IDXGIOutput *output = nullptr;
-        for (UINT o = 0; found == nullptr && adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
+    for (UINT a = 0; found == nullptr; ++a) {
+        IDXGIAdapter1 *adapter = nullptr;
+        if (FAILED(factory->EnumAdapters1(a, &adapter)) || adapter == nullptr) {
+            break;
+        }
+        for (UINT o = 0; found == nullptr; ++o) {
+            IDXGIOutput *output = nullptr;
+            if (FAILED(adapter->EnumOutputs(o, &output)) || output == nullptr) {
+                break;
+            }
             DXGI_OUTPUT_DESC desc = {};
             if (SUCCEEDED(output->GetDesc(&desc)) && desc.Monitor == monitor) {
                 found = output;
@@ -196,18 +250,29 @@ IDXGIOutput *output_for_monitor(IDXGIFactory1 *factory, HMONITOR monitor) {
 
 IDXGIOutput *output_for_window(IDXGISwapChain *sc, HWND hwnd) {
     const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    IDXGIFactory1 *factory = nullptr;
-    if (sc == nullptr || FAILED(sc->GetParent(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory))) || factory == nullptr) {
+    if (monitor == nullptr) {
         return nullptr;
     }
-    IDXGIOutput *found = output_for_monitor(factory, monitor);
-    factory->Release();
+    IDXGIOutput *found = nullptr;
+    IDXGIFactory1 *factory = nullptr;
+    if (sc != nullptr &&
+        SUCCEEDED(sc->GetParent(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory))) &&
+        factory != nullptr) {
+        found = output_for_monitor(factory, monitor);
+        factory->Release();
+    }
+    if (found == nullptr) {
+        if (IDXGIFactory1 *fresh = create_fresh_dxgi_factory()) {
+            found = output_for_monitor(fresh, monitor);
+            fresh->Release();
+        }
+    }
     return found;
 }
 
 HRESULT handle_get_containing_output(PFN_GetContainingOutput orig, IDXGISwapChain *self, IDXGIOutput **output) {
     const HRESULT hr = orig ? orig(self, output) : E_FAIL;
-    if (SUCCEEDED(hr) || output == nullptr) {
+    if (SUCCEEDED(hr) || self == nullptr || output == nullptr) {
         return hr;
     }
     DXGI_SWAP_CHAIN_DESC desc = {};
@@ -222,11 +287,72 @@ HRESULT handle_get_containing_output(PFN_GetContainingOutput orig, IDXGISwapChai
     return hr;
 }
 
-bool save_and_enter_borderless(IDXGISwapChain *sc, HWND hwnd, IDXGIOutput *target) {
+void restore_borderless_window(HWND hwnd, const EmulatedFullscreen &state) {
+    if (state.output != nullptr) {
+        state.output->Release();
+    }
+    if (hwnd == nullptr || !IsWindow(hwnd)) {
+        return;
+    }
+    ScopedBoolFlag win_guard(t_in_fs_window_op);
+    SetWindowLongPtrW(hwnd, GWL_STYLE, state.style);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, state.ex_style);
+    UINT swp = SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOZORDER;
+    if (GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId()) {
+        swp |= SWP_ASYNCWINDOWPOS;
+    }
+    SetWindowPos(
+        hwnd,
+        nullptr,
+        state.rect.left,
+        state.rect.top,
+        state.rect.right - state.rect.left,
+        state.rect.bottom - state.rect.top,
+        swp);
+}
+
+void resize_borderless_window_to_backbuffer(HWND hwnd, uint32_t width, uint32_t height) {
+    if (hwnd == nullptr || !IsWindow(hwnd) || width == 0u || height == 0u) {
+        return;
+    }
+    int x = 0;
+    int y = 0;
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (mon == nullptr) {
+        mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    }
+    MONITORINFO mi = {sizeof(mi)};
+    if (mon != nullptr && GetMonitorInfoW(mon, &mi) &&
+        mi.rcMonitor.right > mi.rcMonitor.left && mi.rcMonitor.bottom > mi.rcMonitor.top) {
+        const LONG mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
+        const LONG mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        x = static_cast<int>(mi.rcMonitor.left + std::max<LONG>(0L, (mon_w - static_cast<LONG>(width)) / 2));
+        y = static_cast<int>(mi.rcMonitor.top + std::max<LONG>(0L, (mon_h - static_cast<LONG>(height)) / 2));
+    }
+    ScopedBoolFlag win_guard(t_in_fs_window_op);
+    UINT swp = SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
+    if (GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId()) {
+        swp |= SWP_ASYNCWINDOWPOS;
+    }
+    SetWindowPos(
+        hwnd,
+        HWND_NOTOPMOST,
+        x,
+        y,
+        static_cast<int>(width),
+        static_cast<int>(height),
+        swp);
+}
+
+bool save_and_enter_borderless(IDXGISwapChain *sc, HWND hwnd, IDXGIOutput *target, bool allow_spoof_fs) {
+    if (hwnd == nullptr || !IsWindow(hwnd)) {
+        return false;
+    }
     const LONG_PTR cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     if ((cur_style & WS_CHILD) != 0) {
         return false;
     }
+    const LONG_PTR cur_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
 
     IDXGIOutput *output = target;
     HMONITOR target_mon = nullptr;
@@ -242,22 +368,58 @@ bool save_and_enter_borderless(IDXGISwapChain *sc, HWND hwnd, IDXGIOutput *targe
     if (target_mon == nullptr) {
         target_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     }
+    if (target_mon == nullptr) {
+        target_mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    }
+
+    MONITORINFO mi = {sizeof(mi)};
+    if (target_mon == nullptr || !GetMonitorInfoW(target_mon, &mi) ||
+        mi.rcMonitor.right <= mi.rcMonitor.left || mi.rcMonitor.bottom <= mi.rcMonitor.top) {
+        if (output != nullptr) {
+            output->Release();
+        }
+        return false;
+    }
+
+    RECT restore_rect{};
+    bool have_cur_rect = false;
+    if (IsIconic(hwnd)) {
+        WINDOWPLACEMENT wp = {sizeof(wp)};
+        if (GetWindowPlacement(hwnd, &wp) &&
+            wp.rcNormalPosition.right > wp.rcNormalPosition.left &&
+            wp.rcNormalPosition.bottom > wp.rcNormalPosition.top) {
+            restore_rect = wp.rcNormalPosition;
+            OffsetRect(&restore_rect, mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top);
+        } else {
+            restore_rect = mi.rcWork;
+        }
+    } else {
+        have_cur_rect = (GetWindowRect(hwnd, &restore_rect) != FALSE);
+    }
 
     EmulatedFullscreen state;
     IDXGIOutput *old_output = nullptr;
     bool first = false;
+    bool skip_window_resize = false;
     {
         std::lock_guard<std::mutex> lock(g_fs_mutex);
         auto it = g_fs.find(sc);
         first = (it == g_fs.end());
+        const bool keep_passive = !allow_spoof_fs || (g_fs_passive_set.count(sc) != 0);
         if (first) {
             state.hwnd = hwnd;
             state.style = cur_style;
-            state.ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            GetWindowRect(hwnd, &state.rect);
+            state.ex_style = cur_ex_style;
+            state.rect = restore_rect;
+            state.passive = keep_passive;
             it = g_fs.emplace(sc, state).first;
         } else {
             old_output = it->second.output;
+            if (it->second.passive) {
+                skip_window_resize = true;
+            } else if (keep_passive) {
+                it->second.passive = true;
+            }
         }
         it->second.output = output;
         state = it->second;
@@ -265,18 +427,29 @@ bool save_and_enter_borderless(IDXGISwapChain *sc, HWND hwnd, IDXGIOutput *targe
     if (old_output != nullptr) {
         old_output->Release();
     }
+    if (skip_window_resize) {
+        return true;
+    }
 
-    MONITORINFO mi = {sizeof(mi)};
-    GetMonitorInfoW(target_mon, &mi);
-    {
-        FsWindowOpGuard win_guard;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, (state.style & ~static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW)) | WS_POPUP | WS_VISIBLE);
+    const LONG_PTR target_style =
+        (state.style & ~static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE | WS_MINIMIZE)) |
+        WS_POPUP | WS_VISIBLE;
+    const LONG_PTR target_ex_style =
+        state.ex_style & ~static_cast<LONG_PTR>(
+            WS_EX_TOPMOST | WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+    const bool already_borderless = !first && have_cur_rect &&
+        cur_style == target_style &&
+        cur_ex_style == target_ex_style &&
+        restore_rect.left == mi.rcMonitor.left &&
+        restore_rect.top == mi.rcMonitor.top &&
+        restore_rect.right == mi.rcMonitor.right &&
+        restore_rect.bottom == mi.rcMonitor.bottom;
+
+    if (!already_borderless) {
+        ScopedBoolFlag win_guard(t_in_fs_window_op);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, target_style);
         // Clear topmost flag so the borderless window yields focus normally.
-        SetWindowLongPtrW(
-            hwnd,
-            GWL_EXSTYLE,
-            state.ex_style & ~static_cast<LONG_PTR>(
-                WS_EX_TOPMOST | WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE));
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, target_ex_style);
         UINT swp = SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
         if (GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId()) {
             swp |= SWP_ASYNCWINDOWPOS;
@@ -292,8 +465,13 @@ bool save_and_enter_borderless(IDXGISwapChain *sc, HWND hwnd, IDXGIOutput *targe
     }
 
     if (first) {
-        SU_LOG("emulating exclusive fullscreen as borderless (%ldx%ld)",
-                mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top);
+        if (!state.passive) {
+            SU_LOG("emulating exclusive fullscreen as borderless (%ldx%ld)",
+                    mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top);
+        } else {
+            SU_LOG("emulating exclusive fullscreen as passive borderless (%ldx%ld)",
+                    mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top);
+        }
     }
     return true;
 }
@@ -306,24 +484,110 @@ HRESULT handle_set_fullscreen_state(
     if (t_in_fs_window_op) {
         return S_OK;
     }
+    if (self == nullptr) {
+        return orig ? orig(self, fullscreen, target) : E_INVALIDARG;
+    }
 
+    const HotSettings s = get_hot_settings();
+    const bool flip_upgraded = is_native_swapchain_flip_upgraded(self);
     bool emulating = false;
+    bool loop_blocked = false;
+    bool flip_blocked = false;
+    EmulatedFullscreen bailout_state;
+    bool do_bailout = false;
+    bool do_restore_flip_guard = false;
     {
         std::lock_guard<std::mutex> lock(g_fs_mutex);
-        emulating = g_fs.count(self) != 0;
+        if (!s.borderless_fullscreen) {
+            clear_guard_sets_locked();
+        }
+        loop_blocked = !flip_upgraded && (g_fs_loop_blocked.count(self) != 0);
+        flip_blocked = flip_upgraded && (g_fs_flip_blocked.count(self) != 0);
+        auto it = g_fs.find(self);
+        if (it != g_fs.end()) {
+            if (loop_blocked && it->second.pending_action == PendingFsAction::BailoutNative) {
+                bailout_state = it->second;
+                g_fs.erase(it);
+                refresh_fs_flags_locked();
+                do_bailout = true;
+            } else if (flip_blocked && it->second.pending_action == PendingFsAction::BailoutFlipGuard) {
+                bailout_state = it->second;
+                g_fs.erase(it);
+                refresh_fs_flags_locked();
+                do_restore_flip_guard = true;
+            } else {
+                emulating = true;
+            }
+        }
     }
-    const HotSettings s = get_hot_settings();
+    if (do_bailout) {
+        restore_borderless_window(bailout_state.hwnd, bailout_state);
+        SU_WARN("exited borderless fullscreen after repeated ResizeBuffers loop (%ux%u)",
+                bailout_state.bailout_width, bailout_state.bailout_height);
+    } else if (do_restore_flip_guard) {
+        restore_borderless_window(bailout_state.hwnd, bailout_state);
+        SU_WARN("restored windowed state on flip-upgraded swapchain after repeated ResizeBuffers loop (%ux%u)",
+                bailout_state.bailout_width, bailout_state.bailout_height);
+    }
+    if (loop_blocked) {
+        return orig ? orig(self, fullscreen, target) : E_FAIL;
+    }
+    if (flip_blocked) {
+        if (fullscreen != FALSE) {
+            return S_OK;
+        }
+        BOOL real_fs = FALSE;
+        HRESULT gfs_hr = E_FAIL;
+        {
+            ScopedBoolFlag fs_guard(t_own_fs_call);
+            gfs_hr = self->GetFullscreenState(&real_fs, nullptr);
+        }
+        if (SUCCEEDED(gfs_hr) && real_fs && orig != nullptr) {
+            return orig(self, FALSE, nullptr);
+        }
+        return S_OK;
+    }
+
+    const bool want_emulate = s.borderless_fullscreen && !is_native_hdr_display();
+    // Flip-promoted swapchains cannot safely enter native exclusive fullscreen under legacy BitBlt call order.
+    const bool force_flip_borderless = flip_upgraded && (fullscreen != FALSE);
+    if (!want_emulate && !emulating && !force_flip_borderless) {
+        return orig ? orig(self, fullscreen, target) : E_FAIL;
+    }
     DXGI_SWAP_CHAIN_DESC desc = {};
-    if ((!s.borderless_fullscreen && !emulating) || FAILED(self->GetDesc(&desc)) || desc.OutputWindow == nullptr) {
+    if (FAILED(self->GetDesc(&desc)) || desc.OutputWindow == nullptr) {
+        if (force_flip_borderless) {
+            return S_OK;
+        }
         return orig ? orig(self, fullscreen, target) : E_FAIL;
     }
     const HWND hwnd = desc.OutputWindow;
 
     if (fullscreen) {
-        if (!save_and_enter_borderless(self, hwnd, target)) {
-            return orig ? orig(self, fullscreen, target) : E_FAIL;
+        if (want_emulate || flip_upgraded) {
+            if (!save_and_enter_borderless(self, hwnd, target, want_emulate)) {
+                if (flip_upgraded) {
+                    return S_OK;
+                }
+                return orig ? orig(self, fullscreen, target) : E_FAIL;
+            }
+            return S_OK;
         }
-        return S_OK;
+        // Emulation was disabled or native HDR became active; restore window before entering native fullscreen.
+        EmulatedFullscreen prev_state;
+        {
+            std::lock_guard<std::mutex> lock(g_fs_mutex);
+            auto it = g_fs.find(self);
+            if (it != g_fs.end()) {
+                prev_state = it->second;
+                g_fs.erase(it);
+                refresh_fs_flags_locked();
+            }
+        }
+        if (prev_state.hwnd != nullptr) {
+            restore_borderless_window(hwnd, prev_state);
+        }
+        return orig ? orig(self, fullscreen, target) : E_FAIL;
     }
 
     EmulatedFullscreen state;
@@ -335,41 +599,25 @@ HRESULT handle_set_fullscreen_state(
             const HWND root = GetAncestor(hwnd, GA_ROOT);
             const bool focused = (fg == hwnd) || (root != nullptr && fg == root);
             // Focus loss during Alt+Tab must not drop emulated exclusive fullscreen while enabled.
-            if (s.borderless_fullscreen && !focused && IsWindowVisible(hwnd)) {
+            if ((want_emulate || flip_upgraded) && !focused && IsWindowVisible(hwnd)) {
                 return S_OK;
             }
             state = it->second;
             g_fs.erase(it);
+            refresh_fs_flags_locked();
         }
     }
     if (state.hwnd != nullptr) {
-        if (state.output != nullptr) {
-            state.output->Release();
-        }
-        {
-            FsWindowOpGuard win_guard;
-            SetWindowLongPtrW(hwnd, GWL_STYLE, state.style);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, state.ex_style);
-            UINT swp = SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOZORDER;
-            if (GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId()) {
-                swp |= SWP_ASYNCWINDOWPOS;
-            }
-            SetWindowPos(
-                hwnd,
-                nullptr,
-                state.rect.left,
-                state.rect.top,
-                state.rect.right - state.rect.left,
-                state.rect.bottom - state.rect.top,
-                swp);
-        }
+        restore_borderless_window(hwnd, state);
         SU_LOG("exited borderless fullscreen");
     }
 
     BOOL real_fs = FALSE;
-    t_own_fs_call = true;
-    const HRESULT gfs_hr = self->GetFullscreenState(&real_fs, nullptr);
-    t_own_fs_call = false;
+    HRESULT gfs_hr = E_FAIL;
+    {
+        ScopedBoolFlag fs_guard(t_own_fs_call);
+        gfs_hr = self->GetFullscreenState(&real_fs, nullptr);
+    }
     if (SUCCEEDED(gfs_hr) && real_fs && orig != nullptr) {
         return orig(self, FALSE, nullptr);
     }
@@ -384,7 +632,8 @@ HRESULT handle_get_fullscreen_state(
     if (!t_own_fs_call) {
         std::lock_guard<std::mutex> lock(g_fs_mutex);
         auto it = g_fs.find(self);
-        if (it != g_fs.end()) {
+        if (it != g_fs.end() && !it->second.passive &&
+            it->second.pending_action == PendingFsAction::None) {
             if (fullscreen != nullptr) {
                 *fullscreen = TRUE;
             }
@@ -403,7 +652,9 @@ HRESULT handle_get_fullscreen_state(
 HRESULT handle_resize_target(PFN_ResizeTarget orig, IDXGISwapChain *self, const DXGI_MODE_DESC *mode) {
     {
         std::lock_guard<std::mutex> lock(g_fs_mutex);
-        if (g_fs.count(self) != 0) {
+        auto it = g_fs.find(self);
+        if (it != g_fs.end() && !it->second.passive &&
+            it->second.pending_action == PendingFsAction::None) {
             return S_OK;
         }
     }
@@ -419,7 +670,7 @@ HRESULT STDMETHODCALLTYPE thunk_CheckColorSpaceSupport(IDXGISwapChain3 *self, DX
 template <size_t Slot>
 HRESULT STDMETHODCALLTYPE thunk_SetColorSpace1(IDXGISwapChain3 *self, DXGI_COLOR_SPACE_TYPE cs) {
     DetourGuard guard;
-    return handle_set_color_space1(Slot, g_real_set_cs[Slot].load(std::memory_order_acquire), self, cs);
+    return handle_set_color_space1(g_real_set_cs[Slot].load(std::memory_order_acquire), self, cs);
 }
 
 template <size_t Slot>
@@ -460,11 +711,11 @@ bool install_slot_hook_locked(
     const std::array<ThunkFn, kMaxVtableSlots> &thunks,
     SlotInstallRecord &out_rec) {
     out_rec = {};
-    if (target == nullptr) {
+    if (target == nullptr || is_hooks_removing()) {
         return false;
     }
     if (is_target_hooked_locked(target)) {
-        return true;
+        return try_reuse_existing_hook_locked(target);
     }
     if (next_slot >= kMaxVtableSlots) {
         return false;
@@ -588,13 +839,6 @@ void install_swapchain_hooks(IDXGISwapChain *native) {
                 } else if (c2.installed) {
                     log_cs_extra = true;
                 }
-                if (c2.installed) {
-                    g_target_to_set_cs_slot[set_fn] = c2.slot;
-                }
-                if (auto it = g_target_to_set_cs_slot.find(set_fn); it != g_target_to_set_cs_slot.end()) {
-                    std::lock_guard<std::mutex> cslock(g_cs_mutex);
-                    g_sc_set_cs_slot[native] = it->second;
-                }
             } else {
                 rollback_slot_hook_locked(c2, g_next_set_cs_slot, g_real_set_cs);
                 rollback_slot_hook_locked(c1, g_next_check_cs_slot, g_real_check_cs);
@@ -651,9 +895,49 @@ IDXGIFactory1 *create_fresh_dxgi_factory() {
     return nullptr;
 }
 
-bool has_emulated_fullscreen() {
+void release_watch_factory() {
+    IDXGIFactory1 *old = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_watch_factory_mutex);
+        old = g_watch_factory;
+        g_watch_factory = nullptr;
+    }
+    if (old != nullptr) {
+        old->Release();
+    }
+}
+
+void store_watch_factory(IDXGIFactory1 *fresh) {
+    if (fresh != nullptr) {
+        fresh->AddRef();
+    }
+    IDXGIFactory1 *old = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_watch_factory_mutex);
+        old = g_watch_factory;
+        g_watch_factory = fresh;
+    }
+    if (old != nullptr) {
+        old->Release();
+    }
+}
+
+bool is_watch_factory_stale() {
+    std::lock_guard<std::mutex> lock(g_watch_factory_mutex);
+    return g_watch_factory == nullptr || g_watch_factory->IsCurrent() == FALSE;
+}
+
+void query_emulated_fullscreen_state(bool &active, bool &passive) {
     std::lock_guard<std::mutex> lock(g_fs_mutex);
-    return !g_fs.empty();
+    active = !g_fs.empty();
+    passive = false;
+    for (const auto &[sc, st] : g_fs) {
+        (void)sc;
+        if (st.passive) {
+            passive = true;
+            break;
+        }
+    }
 }
 
 } // namespace
@@ -679,10 +963,10 @@ void reset_swapchain_hook_state_locked() {
     g_next_get_fs_slot = 0;
     g_next_resize_target_slot = 0;
     g_next_get_output_slot = 0;
-    g_target_to_set_cs_slot.clear();
 }
 
 void release_swapchain_runtime_state() {
+    release_watch_factory();
     std::vector<IDXGIOutput *> outputs_to_release;
     {
         std::lock_guard<std::mutex> lock(g_fs_mutex);
@@ -694,7 +978,11 @@ void release_swapchain_runtime_state() {
             }
         }
         g_fs.clear();
+        g_fs_passive_set.clear();
+        g_fs_loop_blocked.clear();
+        g_fs_flip_blocked.clear();
         g_startup_fs_hwnds.clear();
+        refresh_fs_flags_locked();
     }
     for (IDXGIOutput *out : outputs_to_release) {
         out->Release();
@@ -702,8 +990,9 @@ void release_swapchain_runtime_state() {
     {
         std::lock_guard<std::mutex> lock(g_cs_mutex);
         g_sc_states.clear();
-        g_sc_set_cs_slot.clear();
     }
+    g_game_color_space.store(-1, std::memory_order_relaxed);
+    g_actual_dwm_label.store(-1, std::memory_order_relaxed);
 }
 
 void fill_swapchain_telemetry(HookTelemetry &out) {
@@ -714,7 +1003,13 @@ void fill_swapchain_telemetry(HookTelemetry &out) {
     out.game_color_space = g_game_color_space.load(std::memory_order_relaxed);
     out.actual_dwm_label = g_actual_dwm_label.load(std::memory_order_relaxed);
     out.optimus_output_fallbacks = g_optimus_output_fallbacks.load(std::memory_order_relaxed);
-    out.emulate_fullscreen_active = has_emulated_fullscreen();
+    bool fs_active = false;
+    bool fs_passive = false;
+    query_emulated_fullscreen_state(fs_active, fs_passive);
+    out.emulate_fullscreen_active = fs_active;
+    out.emulate_fullscreen_passive = fs_passive;
+    out.emulate_fullscreen_loop_blocked = g_fs_loop_blocked_active.load(std::memory_order_acquire);
+    out.emulate_fullscreen_flip_guarded = g_fs_flip_blocked_active.load(std::memory_order_acquire);
     out.sc_buffer_count = g_sc_buffer_count.load(std::memory_order_relaxed);
     out.sc_swap_effect = g_sc_swap_effect.load(std::memory_order_relaxed);
     out.sc_flags = g_sc_flags.load(std::memory_order_relaxed);
@@ -733,14 +1028,23 @@ bool on_display_create_swapchain(reshade::api::device_api api, reshade::api::swa
         api != reshade::api::device_api::d3d12) {
         return false;
     }
-    if (desc.back_buffer.texture.samples > 1 ||
-        desc.back_buffer.texture.width < 320 ||
-        desc.back_buffer.texture.height < 240 ||
-        hwnd == nullptr) {
+    if (desc.back_buffer.texture.samples > 1 || hwnd == nullptr) {
+        return false;
+    }
+    uint32_t eff_w = desc.back_buffer.texture.width;
+    uint32_t eff_h = desc.back_buffer.texture.height;
+    if (eff_w == 0 && eff_h == 0) {
+        RECT rc{};
+        if (GetClientRect(static_cast<HWND>(hwnd), &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+            eff_w = static_cast<uint32_t>(rc.right - rc.left);
+            eff_h = static_cast<uint32_t>(rc.bottom - rc.top);
+        }
+    }
+    if (eff_w < 320 || eff_h < 240) {
         return false;
     }
     ensure_settings_loaded(nullptr);
-    if (!get_hot_settings().borderless_fullscreen || !desc.fullscreen_state) {
+    if (is_native_hdr_display() || !get_hot_settings().borderless_fullscreen || !desc.fullscreen_state) {
         return false;
     }
     desc.fullscreen_state = false;
@@ -842,15 +1146,20 @@ SourceColorKind classify_swapchain_color(reshade::api::swapchain *sc) {
 }
 
 void on_display_init_swapchain(reshade::api::swapchain *sc, bool resize) {
-    if (sc != nullptr) {
-        hooks::update_render_device_vendor(sc->get_device());
-    }
-    if (!hooks::is_dxgi_api(sc) || sc->get_back_buffer_count() == 0) {
+    if (sc == nullptr || sc->get_device() == nullptr || sc->get_back_buffer_count() == 0) {
         return;
     }
-    const auto bb_desc = sc->get_device()->get_resource_desc(sc->get_back_buffer(0));
+    const auto bb0 = sc->get_back_buffer(0);
+    if (bb0.handle == 0) {
+        return;
+    }
+    const auto bb_desc = sc->get_device()->get_resource_desc(bb0);
     if (bb_desc.texture.width < 320 || bb_desc.texture.height < 240) {
         // Ignore auxiliary DX12/D3D11 probe swapchains so main display/color state stays intact.
+        return;
+    }
+    hooks::update_render_device_vendor(sc->get_device());
+    if (!hooks::is_dxgi_api(sc)) {
         return;
     }
 
@@ -860,9 +1169,7 @@ void on_display_init_swapchain(reshade::api::swapchain *sc, bool resize) {
     hooks::install_swapchain_hooks(native);
 
     const auto fmt = reshade::api::format_to_default_typed(bb_desc.texture.format, 0);
-    const bool non_hdr_resize = resize &&
-        (fmt != reshade::api::format::r10g10b10a2_unorm &&
-         fmt != reshade::api::format::r16g16b16a16_float);
+    const bool non_hdr_resize = resize && !is_high_bit_depth_format(fmt);
 
     if (native != nullptr) {
         std::lock_guard<std::mutex> lock(hooks::g_cs_mutex);
@@ -871,42 +1178,99 @@ void on_display_init_swapchain(reshade::api::swapchain *sc, bool resize) {
         if (!resize || non_hdr_resize) {
             st.game_cs = resize ? 0 : -1;
             st.saw_reshade_hdr = false;
+            if (!resize) {
+                st.ever_declared_scrgb = false;
+            }
             hooks::g_game_color_space.store(st.game_cs, std::memory_order_relaxed);
         }
         hooks::g_actual_dwm_label.store(-1, std::memory_order_relaxed);
     }
 
-    if (native != nullptr) {
-        DXGI_SWAP_CHAIN_DESC desc = {};
-        if (SUCCEEDED(native->GetDesc(&desc))) {
-            hooks::g_sc_buffer_count.store(desc.BufferCount, std::memory_order_relaxed);
-            hooks::g_sc_swap_effect.store(static_cast<uint32_t>(desc.SwapEffect), std::memory_order_relaxed);
-            hooks::g_sc_flags.store(desc.Flags, std::memory_order_relaxed);
-            hooks::g_sc_sample_count.store(desc.SampleDesc.Count, std::memory_order_relaxed);
-            hooks::g_sc_windowed.store(desc.Windowed != FALSE, std::memory_order_relaxed);
+    DXGI_SWAP_CHAIN_DESC desc = {};
+    const bool have_sc_desc = (native != nullptr && SUCCEEDED(native->GetDesc(&desc)));
 
-            if (desc.OutputWindow != nullptr) {
-                IDXGIFactory1 *factory = nullptr;
-                if (SUCCEEDED(native->GetParent(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory))) && factory != nullptr) {
-                    if (factory->IsCurrent() == FALSE) {
-                        if (IDXGIFactory1 *fresh = hooks::create_fresh_dxgi_factory()) {
-                            factory->Release();
-                            factory = fresh;
-                        }
-                    }
-                    hooks::refresh_adapter_topology_from_factory(factory);
-                    hooks::poll_output_metrics(factory, desc.OutputWindow, true);
-                    factory->Release();
-                }
+    if (resize && native != nullptr) {
+        const bool flip_upgraded = is_native_swapchain_flip_upgraded(native);
+        bool client_matches_bb = false;
+        if (have_sc_desc && desc.OutputWindow != nullptr) {
+            RECT crc{};
+            if (GetClientRect(desc.OutputWindow, &crc)) {
+                const int cw = crc.right - crc.left;
+                const int ch = crc.bottom - crc.top;
+                client_matches_bb =
+                    (cw == static_cast<int>(bb_desc.texture.width)) &&
+                    (ch == static_cast<int>(bb_desc.texture.height));
+            }
+        }
+        const uint64_t now_ms = GetTickCount64();
+        std::lock_guard<std::mutex> lock(hooks::g_fs_mutex);
+        auto it = hooks::g_fs.find(native);
+        if (it != hooks::g_fs.end() &&
+            it->second.pending_action != hooks::PendingFsAction::BailoutNative &&
+            it->second.pending_action != hooks::PendingFsAction::BailoutFlipGuard) {
+            const ResizeLoopAction action = evaluate_resize_loop_step(
+                it->second.resize_tracker,
+                it->second.passive,
+                flip_upgraded,
+                bb_desc.texture.width,
+                bb_desc.texture.height,
+                now_ms);
+            if (action == ResizeLoopAction::EnterPassive) {
+                it->second.passive = true;
+                it->second.bailout_width = bb_desc.texture.width;
+                it->second.bailout_height = bb_desc.texture.height;
+                it->second.pending_action = (flip_upgraded && !client_matches_bb)
+                    ? hooks::PendingFsAction::EnterPassiveMatch
+                    : hooks::PendingFsAction::EnterPassive;
+                hooks::g_fs_passive_set.insert(native);
+                hooks::refresh_fs_flags_locked();
+            } else if (action == ResizeLoopAction::BailoutNative) {
+                it->second.pending_action = hooks::PendingFsAction::BailoutNative;
+                it->second.bailout_width = bb_desc.texture.width;
+                it->second.bailout_height = bb_desc.texture.height;
+                hooks::g_fs_loop_blocked.insert(native);
+                hooks::refresh_fs_flags_locked();
+            } else if (action == ResizeLoopAction::BailoutFlipGuard) {
+                it->second.pending_action = hooks::PendingFsAction::BailoutFlipGuard;
+                it->second.bailout_width = bb_desc.texture.width;
+                it->second.bailout_height = bb_desc.texture.height;
+                hooks::g_fs_flip_blocked.insert(native);
+                hooks::refresh_fs_flags_locked();
+            }
+        }
+    }
 
-                bool startup_fs = false;
-                {
-                    std::lock_guard<std::mutex> lock(hooks::g_fs_mutex);
-                    startup_fs = hooks::g_startup_fs_hwnds.erase(desc.OutputWindow) > 0;
-                }
-                if (startup_fs && get_hot_settings().borderless_fullscreen) {
-                    hooks::save_and_enter_borderless(native, desc.OutputWindow, nullptr);
-                }
+    if (have_sc_desc) {
+        hooks::g_sc_buffer_count.store(desc.BufferCount, std::memory_order_relaxed);
+        hooks::g_sc_swap_effect.store(static_cast<uint32_t>(desc.SwapEffect), std::memory_order_relaxed);
+        hooks::g_sc_flags.store(desc.Flags, std::memory_order_relaxed);
+        hooks::g_sc_sample_count.store(desc.SampleDesc.Count, std::memory_order_relaxed);
+        hooks::g_sc_windowed.store(desc.Windowed != FALSE, std::memory_order_relaxed);
+
+        if (desc.OutputWindow != nullptr) {
+            IDXGIFactory1 *factory = hooks::create_fresh_dxgi_factory();
+            if (factory == nullptr) {
+                native->GetParent(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory));
+            }
+            if (factory != nullptr) {
+                hooks::store_watch_factory(factory);
+                hooks::refresh_adapter_topology_from_factory(factory);
+                hooks::poll_output_metrics(factory, desc.OutputWindow, true);
+                factory->Release();
+            }
+
+            bool startup_fs = false;
+            bool loop_blocked = false;
+            bool flip_blocked = false;
+            {
+                std::lock_guard<std::mutex> lock(hooks::g_fs_mutex);
+                startup_fs = hooks::g_startup_fs_hwnds.erase(desc.OutputWindow) > 0;
+                loop_blocked = hooks::g_fs_loop_blocked.count(native) != 0;
+                flip_blocked = hooks::g_fs_flip_blocked.count(native) != 0;
+            }
+            if (startup_fs && !loop_blocked && !flip_blocked &&
+                !is_native_hdr_display() && get_hot_settings().borderless_fullscreen) {
+                hooks::save_and_enter_borderless(native, desc.OutputWindow, nullptr, true);
             }
         }
     }
@@ -924,11 +1288,13 @@ void on_display_destroy_swapchain(reshade::api::swapchain *sc, bool resize) {
     {
         std::lock_guard<std::mutex> lock(hooks::g_cs_mutex);
         hooks::g_sc_states.erase(native);
-        hooks::g_sc_set_cs_slot.erase(native);
         empty_sc = hooks::g_sc_states.empty();
     }
     if (empty_sc) {
         hooks::reset_nvapi_hdr_mode_on_destroy();
+        hooks::release_watch_factory();
+        hooks::g_game_color_space.store(-1, std::memory_order_relaxed);
+        hooks::g_actual_dwm_label.store(-1, std::memory_order_relaxed);
     }
 
     IDXGIOutput *output_to_release = nullptr;
@@ -939,9 +1305,72 @@ void on_display_destroy_swapchain(reshade::api::swapchain *sc, bool resize) {
             output_to_release = it->second.output;
             hooks::g_fs.erase(it);
         }
+        hooks::g_fs_passive_set.erase(native);
+        hooks::g_fs_loop_blocked.erase(native);
+        hooks::g_fs_flip_blocked.erase(native);
+        hooks::refresh_fs_flags_locked();
     }
     if (output_to_release != nullptr) {
         output_to_release->Release();
+    }
+}
+
+void poll_borderless_emulation_health(reshade::api::swapchain *sc) {
+    if (!get_hot_settings().borderless_fullscreen &&
+        hooks::g_fs_guard_sets_nonempty.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(hooks::g_fs_mutex);
+        hooks::clear_guard_sets_locked();
+    }
+    if (!hooks::g_fs_pending_work.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!hooks::is_dxgi_api(sc)) {
+        return;
+    }
+    auto *native = reinterpret_cast<IDXGISwapChain *>(sc->get_native());
+    if (native == nullptr) {
+        return;
+    }
+    hooks::EmulatedFullscreen state;
+    hooks::PendingFsAction action = hooks::PendingFsAction::None;
+    HWND match_hwnd = nullptr;
+    uint32_t log_w = 0;
+    uint32_t log_h = 0;
+    {
+        std::lock_guard<std::mutex> lock(hooks::g_fs_mutex);
+        auto it = hooks::g_fs.find(native);
+        if (it != hooks::g_fs.end()) {
+            action = it->second.pending_action;
+            if (action == hooks::PendingFsAction::BailoutNative ||
+                action == hooks::PendingFsAction::BailoutFlipGuard) {
+                state = it->second;
+                hooks::g_fs.erase(it);
+                hooks::refresh_fs_flags_locked();
+            } else if (action == hooks::PendingFsAction::EnterPassive ||
+                       action == hooks::PendingFsAction::EnterPassiveMatch) {
+                it->second.pending_action = hooks::PendingFsAction::None;
+                match_hwnd = it->second.hwnd;
+                log_w = it->second.bailout_width;
+                log_h = it->second.bailout_height;
+                hooks::refresh_fs_flags_locked();
+            }
+        }
+    }
+    if (action == hooks::PendingFsAction::BailoutNative) {
+        hooks::restore_borderless_window(state.hwnd, state);
+        SU_WARN("exited borderless fullscreen after repeated ResizeBuffers loop (%ux%u)",
+                state.bailout_width, state.bailout_height);
+    } else if (action == hooks::PendingFsAction::BailoutFlipGuard) {
+        hooks::restore_borderless_window(state.hwnd, state);
+        SU_WARN("restored windowed state on flip-upgraded swapchain after repeated ResizeBuffers loop (%ux%u)",
+                state.bailout_width, state.bailout_height);
+    } else if (action == hooks::PendingFsAction::EnterPassiveMatch) {
+        hooks::resize_borderless_window_to_backbuffer(match_hwnd, log_w, log_h);
+        SU_WARN("switched borderless fullscreen to passive mode and matched backbuffer (%ux%u)",
+                log_w, log_h);
+    } else if (action == hooks::PendingFsAction::EnterPassive) {
+        SU_WARN("switched borderless fullscreen to passive mode after repeated ResizeBuffers loop (%ux%u)",
+                log_w, log_h);
     }
 }
 
@@ -978,24 +1407,15 @@ void sync_swapchain_colorspace(
     }
 
     auto apply_cs = [&](DXGI_COLOR_SPACE_TYPE want) -> bool {
-        hooks::PFN_SetColorSpace1 fn = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(hooks::g_cs_mutex);
-            auto it = hooks::g_sc_set_cs_slot.find(native);
-            if (it != hooks::g_sc_set_cs_slot.end() && it->second < hooks::kMaxVtableSlots) {
-                fn = hooks::g_real_set_cs[it->second].load(std::memory_order_acquire);
-            }
-        }
-        if (fn == nullptr) {
-            fn = hooks::g_real_set_cs[0].load(std::memory_order_acquire);
-        }
         IDXGISwapChain3 *sc3 = nullptr;
-        if (fn != nullptr &&
-            SUCCEEDED(native->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void **>(&sc3))) &&
+        if (SUCCEEDED(native->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void **>(&sc3))) &&
             sc3 != nullptr) {
-            hooks::t_own_cs_call = true;
-            const HRESULT hr = fn(sc3, want);
-            hooks::t_own_cs_call = false;
+            // Dispatch through the COM vtable with bypass flag so multi-vtable proxy swapchains use their own trampoline.
+            HRESULT hr = E_FAIL;
+            {
+                hooks::ScopedBoolFlag cs_guard(hooks::t_own_cs_call);
+                hr = sc3->SetColorSpace1(want);
+            }
             sc3->Release();
             if (SUCCEEDED(hr)) {
                 {
@@ -1064,17 +1484,13 @@ void refresh_display_info_if_monitor_changed(reshade::api::swapchain *sc) {
     const uintptr_t mon_id = reinterpret_cast<uintptr_t>(mon);
     const bool mon_changed = (mon != nullptr && mon_id != hooks::g_last_monitor.load(std::memory_order_relaxed));
 
-    bool factory_stale = false;
-    IDXGIFactory1 *parent = nullptr;
-    if (SUCCEEDED(native->GetParent(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&parent))) && parent != nullptr) {
-        factory_stale = (parent->IsCurrent() == FALSE);
-        parent->Release();
-    }
+    const bool factory_stale = hooks::is_watch_factory_stale();
     if (!mon_changed && !factory_stale) {
         return;
     }
 
     if (IDXGIFactory1 *fresh = hooks::create_fresh_dxgi_factory()) {
+        hooks::store_watch_factory(fresh);
         hooks::refresh_adapter_topology_from_factory(fresh);
         hooks::poll_output_metrics(fresh, desc.OutputWindow, true);
         fresh->Release();

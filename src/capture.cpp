@@ -20,6 +20,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <new>
 #include <stdexcept>
@@ -97,6 +98,7 @@ std::condition_variable g_worker_cv;
 std::deque<PendingJob> g_job_queue;
 size_t g_queued_raw_bytes = 0;
 HANDLE g_worker_handle = nullptr;
+DWORD g_worker_tid = 0;
 bool g_worker_stop = false;
 bool g_worker_started = false;
 
@@ -161,18 +163,31 @@ void record_capture_failure(
 void record_capture_success(
     const PendingJob &job,
     const EncodeStats &stats,
-    bool sdr_copy_failed) {
+    bool sdr_copy_failed,
+    bool depth_copy_failed) {
     std::lock_guard<std::mutex> lock(g_telemetry_mutex);
-    g_telemetry.last_outcome = sdr_copy_failed ? CaptureOutcome::OkSdrCopyFailed : CaptureOutcome::Ok;
-    g_telemetry.last_error_stage = sdr_copy_failed ? CaptureErrorStage::EncodeSdrCopy : CaptureErrorStage::None;
-    g_telemetry.last_os_error = sdr_copy_failed ? stats.last_os_error : 0u;
+    if (sdr_copy_failed) {
+        g_telemetry.last_outcome = CaptureOutcome::OkSdrCopyFailed;
+        g_telemetry.last_error_stage = CaptureErrorStage::EncodeSdrCopy;
+        g_telemetry.last_os_error = stats.last_os_error;
+    } else if (depth_copy_failed) {
+        g_telemetry.last_outcome = CaptureOutcome::OkDepthCopyFailed;
+        g_telemetry.last_error_stage = CaptureErrorStage::EncodeDepthCopy;
+        g_telemetry.last_os_error = stats.last_os_error;
+    } else {
+        g_telemetry.last_outcome = CaptureOutcome::Ok;
+        g_telemetry.last_error_stage = CaptureErrorStage::None;
+        g_telemetry.last_os_error = 0u;
+    }
     g_telemetry.last_width = job.raw.width;
     g_telemetry.last_height = job.raw.height;
     g_telemetry.last_dxgi_format = job.raw.dxgi_format;
     g_telemetry.last_used_msaa_resolve = job.used_msaa_resolve;
     g_telemetry.last_used_fence = job.used_fence;
     g_telemetry.last_wrote_depth_z = stats.wrote_depth_z;
-    g_telemetry.last_depth_status = job.depth_status;
+    g_telemetry.last_depth_status = (!stats.wrote_depth_z && depth_copy_failed)
+        ? DepthCaptureStatus::EncodeFailed
+        : job.depth_status;
     g_telemetry.last_encode_ms = stats.elapsed_seconds * 1000.0f;
     g_telemetry.last_primary_bytes = stats.primary_bytes;
     ++g_telemetry.captures_ok;
@@ -214,22 +229,27 @@ void update_staging_vram_counter_locked() {
 
 void worker_loop() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    const DWORD my_tid = GetCurrentThreadId();
     for (;;) {
         PendingJob job;
         {
             std::unique_lock<std::mutex> lock(g_worker_mutex);
-            if (g_job_queue.empty() && !g_worker_stop) {
-                g_worker_cv.wait_for(lock, kWorkerIdleTimeout, [] {
-                    return g_worker_stop || !g_job_queue.empty();
+            const bool is_owner = (g_worker_tid == my_tid);
+            if (g_job_queue.empty() && !g_worker_stop && is_owner) {
+                g_worker_cv.wait_for(lock, kWorkerIdleTimeout, [my_tid] {
+                    return g_worker_stop || g_worker_tid != my_tid || !g_job_queue.empty();
                 });
             }
             if (g_job_queue.empty()) {
-                // Release the pinned module refcount once idle.
-                if (g_worker_handle != nullptr) {
-                    CloseHandle(g_worker_handle);
-                    g_worker_handle = nullptr;
+                // Release the pinned module refcount once idle without touching a newer worker's handle.
+                if (g_worker_tid == my_tid) {
+                    if (g_worker_handle != nullptr) {
+                        CloseHandle(g_worker_handle);
+                        g_worker_handle = nullptr;
+                    }
+                    g_worker_tid = 0;
+                    g_worker_started = false;
                 }
-                g_worker_started = false;
                 g_queue_depth.store(0u, std::memory_order_relaxed);
                 return;
             }
@@ -269,28 +289,56 @@ void worker_loop() {
                 : stats.written_primary_path.filename();
             const std::string fname = path_to_utf8(saved_name);
             const double mb = static_cast<double>(stats.primary_bytes) / (1024.0 * 1024.0);
-            const bool exr_z_wanted = (job.opts.export_format == ExportFormat::ExrHdr16 && job.opts.exr_include_depth);
-            const char *z_note = stats.wrote_depth_z ? " + Z" : (exr_z_wanted ? ", no depth" : "");
-            char msg[384];
-            if (!stats.sdr_copy_error.empty()) {
-                std::snprintf(msg, sizeof(msg), "Saved %s (%.1f MB%s); SDR copy failed: %s",
-                              fname.c_str(), mb, z_note, stats.sdr_copy_error.c_str());
-                set_status(msg, false, true);
-                record_capture_success(job, stats, true);
-                SU_WARN("%s", msg);
-            } else if (stats.sdr_copy_bytes > 0) {
-                const double sdr_mb = static_cast<double>(stats.sdr_copy_bytes) / (1024.0 * 1024.0);
-                std::snprintf(msg, sizeof(msg), "Saved %s (%.1f MB%s) + SDR (%.1f MB) in %.2f s",
-                              fname.c_str(), mb, z_note, sdr_mb, stats.elapsed_seconds);
-                set_status(msg, false, false);
-                record_capture_success(job, stats, false);
-                SU_LOG("%s", msg);
+            const bool is_exr = (job.opts.export_format == ExportFormat::ExrHdr16);
+            const char *z_note = "";
+            if (is_exr && stats.wrote_depth_z) {
+                z_note = " + Z";
+            } else if (job.opts.include_depth && !stats.wrote_depth_z && stats.depth_copy_error.empty()) {
+                z_note = ", no depth";
+            }
+            const bool has_sdr_err = !stats.sdr_copy_error.empty();
+            const bool has_depth_err = !stats.depth_copy_error.empty();
+            const bool has_warning = has_sdr_err || has_depth_err;
+            const bool has_companions = (stats.sdr_copy_bytes > 0) || (stats.depth_copy_bytes > 0);
+
+            std::string msg = "Saved ";
+            msg += fname;
+            char part[64];
+            if (!has_companions && !has_warning) {
+                std::snprintf(part, sizeof(part), " (%.1f MB%s, %.2f s)", mb, z_note, stats.elapsed_seconds);
+                msg += part;
             } else {
-                std::snprintf(msg, sizeof(msg), "Saved %s (%.1f MB%s, %.2f s)",
-                              fname.c_str(), mb, z_note, stats.elapsed_seconds);
-                set_status(msg, false, false);
-                record_capture_success(job, stats, false);
-                SU_LOG("%s", msg);
+                std::snprintf(part, sizeof(part), " (%.1f MB%s)", mb, z_note);
+                msg += part;
+                if (stats.sdr_copy_bytes > 0) {
+                    const double sdr_mb = static_cast<double>(stats.sdr_copy_bytes) / (1024.0 * 1024.0);
+                    std::snprintf(part, sizeof(part), " + SDR (%.1f MB)", sdr_mb);
+                    msg += part;
+                }
+                if (stats.depth_copy_bytes > 0) {
+                    const double depth_mb = static_cast<double>(stats.depth_copy_bytes) / (1024.0 * 1024.0);
+                    std::snprintf(part, sizeof(part), " + Depth (%.1f MB)", depth_mb);
+                    msg += part;
+                }
+                if (has_companions && !has_warning) {
+                    std::snprintf(part, sizeof(part), " in %.2f s", stats.elapsed_seconds);
+                    msg += part;
+                }
+                if (has_sdr_err) {
+                    msg += "; SDR copy failed: ";
+                    msg += stats.sdr_copy_error;
+                }
+                if (has_depth_err) {
+                    msg += "; Depth map failed: ";
+                    msg += stats.depth_copy_error;
+                }
+            }
+            set_status(msg, false, has_warning);
+            record_capture_success(job, stats, has_sdr_err, has_depth_err);
+            if (has_warning) {
+                SU_WARN("%s", msg.c_str());
+            } else {
+                SU_LOG("%s", msg.c_str());
             }
         } else {
             const CaptureErrorStage err_stage = caught_oom
@@ -333,8 +381,10 @@ bool ensure_worker_started_locked() {
         return false;
     }
     g_worker_stop = false;
-    g_worker_handle = CreateThread(nullptr, 0, worker_thread_proc, pinned, 0, nullptr);
+    DWORD tid = 0;
+    g_worker_handle = CreateThread(nullptr, 0, worker_thread_proc, pinned, 0, &tid);
     if (g_worker_handle != nullptr) {
+        g_worker_tid = tid;
         g_worker_started = true;
         return true;
     }
@@ -367,11 +417,13 @@ uint32_t to_dxgi_code(reshade::api::format fmt, uint32_t &pixel_stride) {
     case F::b8g8r8a8_unorm:
     case F::b8g8r8a8_unorm_srgb:
     case F::b8g8r8x8_unorm:
+    case F::b8g8r8x8_unorm_srgb:
         pixel_stride = 4;
         return 87;
     case F::r8g8b8a8_unorm:
     case F::r8g8b8a8_unorm_srgb:
     case F::r8g8b8x8_unorm:
+    case F::r8g8b8x8_unorm_srgb:
         pixel_stride = 4;
         return 28;
     default:
@@ -384,14 +436,14 @@ void wait_slot_gpu_locked(reshade::api::device *dev, ReadbackSlot &slot, reshade
     if (!slot.in_flight || dev == nullptr) {
         return;
     }
-    if (slot.fence_signaled && slot.fence.handle != 0) {
-        dev->wait(slot.fence, slot.fence_value);
+    if (slot.fence_signaled && slot.fence.handle != 0 && dev->wait(slot.fence, slot.fence_value)) {
         return;
     }
     reshade::api::command_queue *q = (slot.queue != nullptr) ? slot.queue : fallback_queue;
     if (q != nullptr) {
         if (slot.needs_fence_signal) {
             q->flush_immediate_command_list();
+            slot.needs_fence_signal = false;
         }
         q->wait_idle();
     }
@@ -579,7 +631,7 @@ void harvest_slot_locked(reshade::api::device *dev, ReadbackSlot &slot) {
                 } catch (const std::bad_alloc &) {
                     raw.depth_z.clear();
                     depth_status = DepthCaptureStatus::MapFailed;
-                    SU_WARN("out of memory allocating depth buffer copy; falling back to RGB EXR");
+                    SU_WARN("out of memory allocating depth buffer copy; skipping depth map");
                 }
             } else {
                 depth_status = DepthCaptureStatus::MapFailed;
@@ -587,7 +639,7 @@ void harvest_slot_locked(reshade::api::device *dev, ReadbackSlot &slot) {
             }
         } else {
             depth_status = DepthCaptureStatus::MapFailed;
-            SU_WARN("failed to map depth staging texture; falling back to RGB EXR");
+            SU_WARN("failed to map depth staging texture; skipping depth map");
         }
     }
 
@@ -627,6 +679,10 @@ std::filesystem::path build_capture_path(const Settings &s, ExportFormat effecti
     }
     if (stem.size() > 64) {
         stem.resize(64);
+        // Never leave a trailing UTF-16 high surrogate when truncating astral characters.
+        if (!stem.empty() && stem.back() >= 0xD800u && stem.back() <= 0xDBFFu) {
+            stem.pop_back();
+        }
     }
 
     const wchar_t *tag = hdr_source ? L"hdr" : L"sdr";
@@ -721,7 +777,8 @@ void on_capture_frame_poll(reshade::api::device *dev, reshade::api::command_queu
                 wait_slot_gpu_locked(dev, slot, queue != nullptr ? queue : g_slot_queue);
                 harvest_slot_locked(dev, slot);
             }
-        } else if (slot.staging.handle != 0 && frame_index >= slot.last_used_frame + kStagingIdleFrames) {
+        } else if ((slot.staging.handle != 0 || slot.depth_staging.handle != 0 || slot.resolve_temp.handle != 0) &&
+                   frame_index >= slot.last_used_frame + kStagingIdleFrames) {
             destroy_slot_locked(dev, slot);
         }
     }
@@ -775,7 +832,7 @@ bool consume_capture_if_requested(
     }
 
     const auto desc = dev->get_resource_desc(source_res);
-    if (desc.texture.width == 0 || desc.texture.height == 0) {
+    if (desc.type != reshade::api::resource_type::texture_2d || desc.texture.width == 0 || desc.texture.height == 0) {
         set_status("Capture failed: game display not ready", false, true);
         record_capture_failure(CaptureOutcome::Failed, CaptureErrorStage::SwapchainNotReady);
         return false;
@@ -784,11 +841,19 @@ bool consume_capture_if_requested(
     const auto res_fmt = reshade::api::format_to_default_typed(desc.texture.format, -1);
     uint32_t px_stride = 0;
     const uint32_t dxgi_fmt = to_dxgi_code(typed_fmt, px_stride);
-    if (dxgi_fmt == 0) {
+    if (dxgi_fmt == 0 || px_stride == 0) {
         set_status("Capture failed: unsupported back buffer format", false, true);
         record_capture_failure(
             CaptureOutcome::Failed, CaptureErrorStage::UnsupportedFormat, 0,
             desc.texture.width, desc.texture.height, 0);
+        return false;
+    }
+    const size_t max_bytes_per_px = static_cast<size_t>(px_stride) + sizeof(float);
+    if (desc.texture.width > std::numeric_limits<uint32_t>::max() / px_stride ||
+        static_cast<size_t>(desc.texture.width) > std::numeric_limits<size_t>::max() / max_bytes_per_px ||
+        static_cast<size_t>(desc.texture.height) > std::numeric_limits<size_t>::max() / (static_cast<size_t>(desc.texture.width) * max_bytes_per_px)) {
+        set_status("Capture failed: game display not ready", false, true);
+        record_capture_failure(CaptureOutcome::Failed, CaptureErrorStage::SwapchainNotReady);
         return false;
     }
 
@@ -803,9 +868,16 @@ bool consume_capture_if_requested(
         }
     }
     if (chosen == nullptr) {
-        wait_slot_gpu_locked(dev, g_slots[0], queue);
-        harvest_slot_locked(dev, g_slots[0]);
-        chosen = &g_slots[0];
+        // Reclaim the oldest in-flight slot to minimize GPU stall and preserve capture order.
+        ReadbackSlot *oldest = &g_slots[0];
+        for (size_t i = 1; i < kMaxStagingSlots; ++i) {
+            if (g_slots[i].last_used_frame < oldest->last_used_frame) {
+                oldest = &g_slots[i];
+            }
+        }
+        wait_slot_gpu_locked(dev, *oldest, queue);
+        harvest_slot_locked(dev, *oldest);
+        chosen = oldest;
     }
 
     const bool need_resolve = (desc.texture.samples > 1);
@@ -923,10 +995,15 @@ bool consume_capture_if_requested(
     chosen->opts.exr_compression = s.exr_compression;
     chosen->opts.jxl_quality = s.jxl_quality;
     chosen->opts.exr_primaries = s.exr_primaries;
-    const bool want_depth_z = (effective_fmt == ExportFormat::ExrHdr16 && s.exr_include_depth);
-    chosen->opts.exr_include_depth = want_depth_z;
+    const bool depth_api_ok =
+        (dev->get_api() == reshade::api::device_api::d3d11 ||
+         dev->get_api() == reshade::api::device_api::d3d12);
+    const bool want_depth_z = depth_api_ok && s.include_depth;
+    chosen->opts.include_depth = want_depth_z;
     chosen->has_depth_copy = false;
-    chosen->depth_status = want_depth_z ? depth_status : DepthCaptureStatus::Off;
+    chosen->depth_status = want_depth_z
+        ? depth_status
+        : (s.include_depth ? DepthCaptureStatus::UnsupportedApi : DepthCaptureStatus::Off);
     if (!want_depth_z && chosen->depth_staging.handle != 0) {
         dev->destroy_resource(chosen->depth_staging);
         chosen->depth_staging = {0};
@@ -985,7 +1062,8 @@ bool consume_capture_if_requested(
     chosen->opts.output_path = build_capture_path(s, effective_fmt, is_hdr_source);
     chosen->in_flight = true;
     chosen->fence_signaled = false;
-    chosen->needs_fence_signal = (chosen->fence.handle != 0);
+    // Always flush the immediate command list before signaling or waiting, even without a GPU fence.
+    chosen->needs_fence_signal = true;
     chosen->harvest_frame = frame_index + kReadbackDelayFrames;
     chosen->last_used_frame = frame_index;
     update_in_flight_counter_locked();
@@ -1019,7 +1097,7 @@ void on_capture_destroy_swapchain(reshade::api::swapchain *sc, bool resize) {
             s.needs_fence_signal = false;
             s.fence_signaled = false;
             s.sc = nullptr;
-            if (resize && slot_vram_bytes(s) > kOversizedStagingBytes) {
+            if (!resize || slot_vram_bytes(s) > kOversizedStagingBytes) {
                 destroy_slot_locked(g_slot_device, s);
             }
         }
@@ -1037,13 +1115,17 @@ void on_capture_destroy_command_queue(reshade::api::command_queue *queue) {
     }
     std::lock_guard<std::mutex> lock(g_slot_mutex);
     bool any_in_flight = false;
+    bool any_needs_flush = false;
     for (const auto &s : g_slots) {
         if (s.in_flight && (s.queue == queue || (s.queue == nullptr && queue == g_slot_queue))) {
             any_in_flight = true;
-            break;
+            any_needs_flush |= s.needs_fence_signal;
         }
     }
     if (any_in_flight) {
+        if (any_needs_flush) {
+            queue->flush_immediate_command_list();
+        }
         queue->wait_idle();
         for (auto &s : g_slots) {
             if (s.in_flight && (s.queue == queue || (s.queue == nullptr && queue == g_slot_queue))) {
@@ -1091,6 +1173,7 @@ void on_capture_destroy_device(reshade::api::device *dev) {
         if (g_worker_started) {
             g_worker_stop = true;
             g_worker_started = false;
+            g_worker_tid = 0;
             to_join = g_worker_handle;
             g_worker_handle = nullptr;
         }
@@ -1110,6 +1193,7 @@ void shutdown_capture_worker() {
         g_worker_stop = true;
         if (g_worker_started) {
             g_worker_started = false;
+            g_worker_tid = 0;
             to_close = g_worker_handle;
             g_worker_handle = nullptr;
         }
@@ -1157,12 +1241,13 @@ CaptureTelemetry get_capture_telemetry() {
 
 const char *capture_outcome_label(CaptureOutcome outcome) {
     switch (outcome) {
-    case CaptureOutcome::Ok:               return "Ok";
-    case CaptureOutcome::OkSdrCopyFailed:  return "OkSdrCopyFailed";
-    case CaptureOutcome::Failed:           return "Failed";
-    case CaptureOutcome::DroppedQueueFull: return "DroppedQueueFull";
-    case CaptureOutcome::CanceledClosed:   return "CanceledClosed";
-    default:                               return "None";
+    case CaptureOutcome::Ok:                return "Ok";
+    case CaptureOutcome::OkSdrCopyFailed:   return "OkSdrCopyFailed";
+    case CaptureOutcome::OkDepthCopyFailed: return "OkDepthCopyFailed";
+    case CaptureOutcome::Failed:            return "Failed";
+    case CaptureOutcome::DroppedQueueFull:  return "DroppedQueueFull";
+    case CaptureOutcome::CanceledClosed:    return "CanceledClosed";
+    default:                                return "None";
     }
 }
 
@@ -1183,6 +1268,7 @@ const char *capture_error_stage_label(CaptureErrorStage stage) {
     case CaptureErrorStage::EncodeInvalidInput: return "EncodeInvalidInput";
     case CaptureErrorStage::EncodeOom:          return "EncodeOom";
     case CaptureErrorStage::EncodeSdrCopy:      return "EncodeSdrCopy";
+    case CaptureErrorStage::EncodeDepthCopy:    return "EncodeDepthCopy";
     default:                                    return "None";
     }
 }
@@ -1196,6 +1282,7 @@ const char *depth_capture_status_label(DepthCaptureStatus status) noexcept {
     case DepthCaptureStatus::PipelineInit:   return "PipelineInit";
     case DepthCaptureStatus::StagingAlloc:   return "StagingAlloc";
     case DepthCaptureStatus::MapFailed:      return "MapFailed";
+    case DepthCaptureStatus::EncodeFailed:   return "EncodeFailed";
     default:                                 return "Off";
     }
 }

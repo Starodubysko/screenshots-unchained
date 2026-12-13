@@ -34,18 +34,21 @@ injectors instead of loading inside ReShade as a single `.addon64`.
 
 1. Download `screenshots_unchained.addon64` from
 [Releases](https://github.com/Starodubysko/screenshots-unchained/releases) and
-copy it into the game folder where ReShade (with full add-on support) is
-installed, next to `ReShade.ini`.
+copy it next to `ReShade.ini` in a game using ReShade with full add-on
+support.
 2. Add `LoadFromDllMain=screenshots_unchained.addon64` under `[ADDON]` in
 `ReShade.ini` or launch the game twice so the add-on writes it on first run.
-3. On SDR monitors, enable HDR in the game and match **Reported Peak** (`1000`
-nits default).
-4. Press `Right Alt + Print Screen` to capture. Open ReShade's **Add-ons** tab
-for settings (enable **Separate Window** under **Advanced** for a dockable tab).
+3. On SDR monitors, enable HDR in the game and match **Reported Peak** under
+**Advanced**, defaulting to `1000` nits and adjustable from `400` to `10000`
+nits.
+4. Press `Right Alt + Print Screen`, customizable under **Shortcut**, to
+capture into `Screenshots Unchained` next to `ReShade.ini`. Open ReShade's
+**Add-ons** tab for settings or configure **Output Folder** and **Separate
+Window** under **Advanced** to dock the UI in its own `ScrUnchained` tab.
 
 > [!WARNING]
 > Anti-cheat systems in multiplayer games may block or flag custom ReShade
-> add-ons and API hooks; offline and single-player games are recommended.
+> add-ons and API hooks; use in offline and single-player games.
 
 ## SDR Setups
 
@@ -56,22 +59,26 @@ for settings (enable **Separate Window** under **Advanced** for a dockable tab).
 </picture>
 
 - **HDR on SDR Monitors.** Unlocks in-game HDR on DirectX 11 and 12 so games
-and HDR-aware ReShade shaders render with full highlight headroom (SDR-only
-shaders can clip or distort HDR values). Captures save the raw HDR frame plus a
-tone-mapped **SDR Copy** (`PNG` default) before the live viewfinder applies
-**Neutral**, **BT.2390** or **AgX** curves, **Exposure** (`1/3`-stop steps) and
-**Reference White** (`203` nits default; adjusts SDR preview and SDR exports
-without altering HDR files).
-- **Borderless Fullscreen.** Converts exclusive-fullscreen requests into a
-borderless window on SDR displays so Windows does not drop spoofed HDR.
-- **Inspection Overlays.** Under **Advanced**, **Inspection** previews exposure
-and gamut with **EL Zone** (stops from `18%` middle gray), **Zebra** (SDR peak
-clipping) and **Gamut** (colors outside Rec.709). Overlays and ReShade menus
-stay out of saved files.
+and HDR-aware ReShade shaders keep highlight headroom; SDR-only shaders can
+still clip or distort HDR values. Captures save the raw HDR frame plus a
+tone-mapped **SDR Copy**, defaulting to `8-bit` `PNG`, before the live
+viewfinder runs. **Curve** (**Neutral** default, **BT.2390** or **AgX**),
+**Exposure** from `-4` to `+4 EV` in `1/3`-stop steps and **Reference White**
+from `80` to `400` nits, defaulting to `203`, adjust only the SDR preview
+and SDR exports without altering HDR files.
+- **Borderless Fullscreen.** Under **Advanced**, converts exclusive-fullscreen
+requests into a borderless window on SDR displays so Windows does not drop
+spoofed HDR. Running games in native Borderless Window mode is still
+recommended for D3D11 swapchain upgrades, non-native resolutions and
+hotsampling.
+- **Inspection Overlays.** Under **Advanced**, **Inspection** defaults to
+**Normal** and adds exposure and gamut previews: **EL Zone** maps stops from
+`18%` middle gray, **Zebra** marks SDR peak clipping and **Gamut** highlights
+colors outside Rec.709. Overlays and ReShade menus stay out of saved files.
 - **D3D11 8-Bit Swapchain Upgrade.** For DirectX 11 SDR games, **Swapchain**
-upgrades 8-bit back buffers to `10-bit` (`RGB10A2`) or `FP16` (`RGBA16F`)
-before ReShade runs and applies 32-slice blue-noise dithering to the 8-bit
-display output.
+under **Advanced** upgrades 8-bit back buffers to `10-bit` `RGB10A2` by
+default or `FP16` `RGBA16F` before ReShade runs, applying 32-slice blue-noise
+dithering to the 8-bit display output. Set **Off** to keep native 8-bit.
 
 ## HDR Setups
 
@@ -87,37 +94,44 @@ viewfinder passes and reads monitor peak brightness for HDR metadata.
 files on worker threads without freezing gameplay.
 - **HDR Metadata and SDR Copies.** Embeds standard HDR10 color and brightness
 metadata in `PNG` and `JPEG XL` files so browsers, viewers and editors
-recognize HDR automatically and writes linear `FP16` scene color to `OpenEXR`.
-**SDR Copy** defaults to **Off** and can save a tone-mapped `PNG` or `JXL`
-alongside each HDR capture for sharing.
+recognize HDR automatically, and writes linear `FP16` scene color with `203`
+nits mapped to `1` in `OpenEXR`. **SDR Copy** defaults to **Off** and can save
+an `8-bit`, `12-bit` or `16-bit` tone-mapped `PNG` or `JXL` alongside each HDR
+capture for sharing.
 
 ## Formats and Compatibility
 
 | Format | Purpose | Bit Depth | Options |
 | :--- | :--- | :--- | :--- |
-| **PNG** (`.png`) | Lossless files with broad app and browser support (default) | `8` or `16-bit` SDR; `16-bit` HDR PQ | Automatic HDR10 metadata |
+| **PNG** (`.png`) | Default lossless format with broad app and browser support | `8` or `16-bit` SDR; `16-bit` HDR PQ | Automatic HDR10 metadata |
 | **JPEG XL** (`.jxl`) | `16-bit PNG` quality at a fraction of the file size | `8`, `10` or `12-bit` SDR; `10` or `16-bit` HDR PQ | **Lossless**, **Balanced** (default) or **Compact** |
-| **OpenEXR** (`.exr`) | Linear HDR scene color and depth for external grading | `FP16` linear HDR | **Rec.2020** (default), **Rec.709** or **ACEScg**; **PIZ** (default), **ZIP** or **PXR24**; `Z` depth |
+| **OpenEXR** (`.exr`) | Linear HDR scene color and float depth for external grading | `FP16` linear HDR | **Rec.2020** (default), **Rec.709** or **ACEScg**; **PIZ** (default), **ZIP** or **PXR24**; embedded `Z` |
 
 | API | Capabilities |
 | :--- | :--- |
-| **D3D12** | HDR spoofing, frame-generation support, live SDR viewfinder, depth export and screenshot capture |
-| **D3D11** | HDR spoofing, live SDR viewfinder, 8-bit SDR **Swapchain** upgrade (`10-bit` or `FP16`), depth export and screenshot capture |
-| **Vulkan / D3D10 / OpenGL** | Screenshot capture (`PNG`, `JPEG XL` and `OpenEXR`) |
+| **D3D12** | HDR spoofing, frame-generation support, live SDR viewfinder, **Depth Map** and screenshot capture |
+| **D3D11** | HDR spoofing, live SDR viewfinder, `10-bit` or `FP16` **Swapchain** upgrade, **Depth Map** and screenshot capture |
+| **Vulkan / D3D10 / OpenGL** | Screenshot capture in `PNG`, `JPEG XL` and HDR `OpenEXR` |
 
-- **Bit-Depth Parity.** `16-bit PNG` matches `12-bit JXL` (and `10-bit JXL` on
-`RGB10A2` passthrough) in visual quality; `PNG` uses 16-bit because the format
-supports 8-bit and 16-bit containers only. Tone-mapped SDR `JXL` uses `12-bit`
-even on `10-bit` HDR10 sources because PQ-to-sRGB conversion runs in float and
-loses shadow precision at 10-bit.
-- **8-Bit Dithering.** Quantizing `10-bit`, `FP16` or HDR frames directly to
-`8-bit` turns smooth gradients into visible steps, so `8-bit` exports apply
-blue-noise dithering on step-down while saving native 8-bit SDR buffers
-untouched.
-- **Depth Channel.** On DirectX 11 and 12, **Include Depth (Z)** adds a linear
-32-bit float `Z` channel from ReShade's **Generic Depth** add-on rounded to
-24-bit float precision; **PXR24** keeps RGB lossless and saves the smallest
-depth files.
+- **Bit-Depth Parity.** `16-bit PNG` matches `12-bit JXL`, as well as `10-bit`
+`JXL` on `RGB10A2` passthrough, in visual quality. `PNG` uses 16-bit because
+the format supports only 8-bit and 16-bit containers. High-bit tone-mapped
+SDR `JXL` uses `12-bit` even on `10-bit` HDR10 sources because PQ-to-sRGB
+conversion runs in float and loses shadow precision at 10-bit.
+- **8-Bit Dithering.** Quantizing `10-bit`, `FP16` or HDR frames to `8-bit`
+turns smooth gradients into visible steps, so `8-bit` exports apply blue-noise
+dithering on step-down while saving native 8-bit SDR buffers untouched.
+- **Depth Map.** On DirectX 11 and 12, **Depth Map** captures linear depth
+from ReShade's **Generic Depth** add-on; verify alignment with
+`DisplayDepth.fx`. `OpenEXR` embeds a 32-bit float `Z` channel rounded to
+24-bit precision, where **PXR24** keeps RGB lossless with the smallest depth
+files, while `PNG` and `JPEG XL` save a companion 16-bit linear grayscale
+`*_depth.png`. Games write raw depth without antialiasing and often dither
+alpha cutouts, so depth edges look rougher than TAA or upscaled color.
+Supersample and downsample after post-processing for clean edges.
+
+![HDR OpenEXR, linear depth map and depth-masked bokeh with relighting](https://github.com/user-attachments/assets/32de1deb-95b2-4bea-bad9-d36b72ce5c9f)
+
 - **Hardware Notes.** DXGI and DisplayConfig hooks work across NVIDIA, AMD and
 Intel GPUs. In-game testing covers a hybrid Lenovo Legion 5 15ARP8 laptop
 (NVIDIA GeForce RTX 4060 Laptop GPU with AMD Radeon iGPU) on its built-in SDR
@@ -125,9 +139,10 @@ display; physical HDR monitors and discrete AMD or Intel GPUs remain untested.
 Games using proprietary AMD AGS HDR paths without DXGI fallback are not
 spoofed.
 - **Diagnostics.** Under **Advanced** / **Debug**, **Copy Diagnostics** copies
-anonymized setup and capture telemetry. Separate multiple
-`[ADDON] LoadFromDllMain` filenames in `ReShade.ini` with commas or toggle
-**Early Load (DllMain)** in the UI.
+anonymized setup and capture telemetry, alongside toggles for **Early Load
+(DllMain)**, **Spoof DXGI**, **Spoof NVAPI**, **Hide NVAPI**, **Sync ReShade
+Screenshot Key** and **Bypass Viewfinder (Raw)**. Separate multiple `[ADDON]
+LoadFromDllMain` filenames in `ReShade.ini` with commas.
 - **Uninstall.** Delete `screenshots_unchained.addon64` from the game folder
 and remove its entry from `[ADDON] LoadFromDllMain` in `ReShade.ini`.
 
@@ -136,7 +151,7 @@ and remove its entry from `[ADDON] LoadFromDllMain` in `ReShade.ini`.
 Requires [CMake](https://cmake.org/download/) 3.20+,
 [Git](https://git-scm.com/download/win) and
 [Visual Studio](https://visualstudio.microsoft.com/downloads/) 2022 or newer
-(**Desktop development with C++**):
+with the **Desktop development with C++** workload:
 
 ```powershell
 cmake -S . -B build -A x64

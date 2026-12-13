@@ -8,6 +8,7 @@
 
 #include "hotkey_input.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <iterator>
@@ -22,16 +23,18 @@ using NtUserGetAsyncKeyStateFn = SHORT(WINAPI *)(int);
 // ReShade's GetAsyncKeyState hook returns 0 while the overlay blocks input and omits left/right modifiers;
 // win32u!NtUserGetAsyncKeyState reads live hardware modifier and Print Screen state directly.
 NtUserGetAsyncKeyStateFn resolve_nt_user_get_async_key_state() noexcept {
-    static const NtUserGetAsyncKeyStateFn fn = []() noexcept -> NtUserGetAsyncKeyStateFn {
-        if (HMODULE w32u = GetModuleHandleW(L"win32u.dll")) {
-            if (auto p = reinterpret_cast<NtUserGetAsyncKeyStateFn>(
-                    GetProcAddress(w32u, "NtUserGetAsyncKeyState"))) {
-                return p;
-            }
+    static std::atomic<NtUserGetAsyncKeyStateFn> cached{nullptr};
+    if (const NtUserGetAsyncKeyStateFn fn = cached.load(std::memory_order_acquire)) {
+        return fn;
+    }
+    if (HMODULE w32u = GetModuleHandleW(L"win32u.dll")) {
+        if (auto p = reinterpret_cast<NtUserGetAsyncKeyStateFn>(
+                GetProcAddress(w32u, "NtUserGetAsyncKeyState"))) {
+            cached.store(p, std::memory_order_release);
+            return p;
         }
-        return nullptr;
-    }();
-    return fn;
+    }
+    return nullptr;
 }
 
 std::string key_name(int vk) {
@@ -85,24 +88,26 @@ std::string key_name(int vk) {
     case VK_OEM_8: return "OEM 8";
     case VK_OEM_102: return "OEM 102";
     }
-    UINT scan = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC);
-    wchar_t name_w[64] = {};
-    if (scan != 0 && GetKeyNameTextW(static_cast<LONG>(scan << 16), name_w, static_cast<int>(std::size(name_w))) > 0) {
-        std::string ascii;
-        bool all_ascii = true;
-        for (const wchar_t *p = name_w; *p != L'\0'; ++p) {
-            if (*p < 0x20 || *p > 0x7E) {
-                all_ascii = false;
-                break;
+    if (vk > 0 && vk <= 0xFF) {
+        const UINT scan = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC);
+        wchar_t name_w[64] = {};
+        if (scan != 0 && GetKeyNameTextW(static_cast<LONG>(scan << 16), name_w, static_cast<int>(std::size(name_w))) > 0) {
+            std::string ascii;
+            bool all_ascii = true;
+            for (const wchar_t *p = name_w; *p != L'\0'; ++p) {
+                if (*p < 0x20 || *p > 0x7E) {
+                    all_ascii = false;
+                    break;
+                }
+                ascii.push_back(static_cast<char>(*p));
             }
-            ascii.push_back(static_cast<char>(*p));
-        }
-        if (all_ascii && !ascii.empty()) {
-            return ascii;
+            if (all_ascii && !ascii.empty()) {
+                return ascii;
+            }
         }
     }
     char code[16];
-    std::snprintf(code, sizeof(code), "0x%02X", vk);
+    std::snprintf(code, sizeof(code), "0x%02X", static_cast<unsigned>(vk) & 0xFFu);
     return code;
 }
 
@@ -123,6 +128,7 @@ struct CachedReshadeOverlayKey {
 
 constexpr auto kReshadeKeyCacheTtl = std::chrono::milliseconds(1000);
 constexpr auto kSnapshotDedupWindow = std::chrono::milliseconds(150);
+constexpr auto kSnapReleaseModWindow = std::chrono::milliseconds(80);
 constexpr double kSuppressSeconds = 0.20;
 
 std::mutex g_hk_mutex;
@@ -140,6 +146,19 @@ std::chrono::steady_clock::time_point g_esc_cancel_time{};
 bool g_snapshot_was_down = false;
 bool g_snapshot_saw_press = false;
 std::chrono::steady_clock::time_point g_snapshot_released_time{};
+
+bool g_has_prev_mods = false;
+ModifierState g_prev_frame_mods{};
+std::chrono::steady_clock::time_point g_prev_mods_time{};
+
+int g_tracked_cap_vk = 0;
+bool g_cap_key_was_down = false;
+uint32_t g_tracked_rs_vk = 0;
+bool g_rs_key_was_down = false;
+
+bool has_any_modifier(const ModifierState &m) noexcept {
+    return m.ctrl || m.shift || m.win || m.alt_any || m.l_alt || m.r_alt || m.alt_mode != CaptureAltMode::Off;
+}
 
 CachedReshadeKey g_cached_rs_key;
 CachedReshadeOverlayKey g_cached_rs_overlay;
@@ -308,6 +327,14 @@ void on_overlay_closed_hotkeys() {
     g_listening_frame_id = 0;
     g_text_input_active = false;
     g_text_input_frame_id = 0;
+    const bool snap_down = raw_async_key_down(VK_SNAPSHOT);
+    g_snapshot_was_down = snap_down;
+    if (snap_down) {
+        g_snapshot_saw_press = true;
+        g_snapshot_released_time = {};
+    }
+    g_has_prev_mods = false;
+    g_prev_frame_mods = {};
     g_cached_rs_key.valid = false;
     g_cached_rs_overlay.valid = false;
 }
@@ -326,6 +353,13 @@ void reset_hotkey_suppression() {
     g_snapshot_was_down = false;
     g_snapshot_saw_press = false;
     g_snapshot_released_time = {};
+    g_has_prev_mods = false;
+    g_prev_frame_mods = {};
+    g_prev_mods_time = {};
+    g_tracked_cap_vk = 0;
+    g_cap_key_was_down = false;
+    g_tracked_rs_vk = 0;
+    g_rs_key_was_down = false;
     g_cached_rs_key = CachedReshadeKey{};
     g_cached_rs_overlay = CachedReshadeOverlayKey{};
 }
@@ -398,30 +432,43 @@ bool poll_capture_hotkeys(reshade::api::effect_runtime *rt) {
     const auto now = std::chrono::steady_clock::now();
 
     std::lock_guard<std::mutex> lock(g_hk_mutex);
-    if (is_suppressed_locked(now)) {
+    ReShadeKeyBinding rs_key{};
+    const bool have_rs_key = s.sync_reshade_screenshot && read_cached_rs_key_locked(rt, rs_key);
+    const bool fg = is_runtime_foreground(rt);
+    if (is_suppressed_locked(now) || !fg) {
         const bool snap_down = raw_async_key_down(VK_SNAPSHOT);
-        g_snapshot_was_down = snap_down;
         if (snap_down) {
             g_snapshot_saw_press = true;
+            g_snapshot_released_time = {};
+        } else if (g_snapshot_was_down) {
             g_snapshot_released_time = now;
         }
+        g_snapshot_was_down = snap_down;
+        if (s.capture_vk > 0 && s.capture_vk != VK_SNAPSHOT) {
+            g_tracked_cap_vk = s.capture_vk;
+            g_cap_key_was_down = raw_async_key_down(s.capture_vk);
+        }
+        if (have_rs_key && rs_key.vk != VK_SNAPSHOT) {
+            g_tracked_rs_vk = rs_key.vk;
+            g_rs_key_was_down = raw_async_key_down(static_cast<int>(rs_key.vk));
+        }
+        g_has_prev_mods = false;
+        g_prev_frame_mods = {};
         return false;
     }
 
-    ReShadeKeyBinding rs_key{};
-    const bool have_rs_key = s.sync_reshade_screenshot && read_cached_rs_key_locked(rt, rs_key);
     const bool track_snap = (s.capture_vk == VK_SNAPSHOT) || (have_rs_key && rs_key.vk == VK_SNAPSHOT);
 
     bool snap_event = false;
+    bool snap_from_release = false;
     if (track_snap) {
         // Windows omits key-down messages for Print Screen; poll its physical rising edge and ReShade flags.
         const bool raw_snap_down = raw_async_key_down(VK_SNAPSHOT);
         const bool snap_rising = raw_snap_down && !g_snapshot_was_down;
         if (snap_rising) {
-            const bool fg = is_runtime_foreground(rt);
             g_snapshot_saw_press = true;
             g_snapshot_released_time = {};
-            snap_event = fg;
+            snap_event = true;
         } else if (!raw_snap_down && g_snapshot_was_down) {
             g_snapshot_released_time = now;
         }
@@ -440,6 +487,7 @@ bool poll_capture_hotkeys(reshade::api::effect_runtime *rt) {
                 g_snapshot_saw_press = false;
                 if (!dup) {
                     snap_event = true;
+                    snap_from_release = true;
                 }
             }
         }
@@ -453,24 +501,88 @@ bool poll_capture_hotkeys(reshade::api::effect_runtime *rt) {
         g_snapshot_saw_press = false;
     }
 
-    const bool cap_key_fired = (s.capture_vk == VK_SNAPSHOT)
-        ? snap_event
-        : (s.capture_vk > 0 && rt->is_key_pressed(static_cast<uint32_t>(s.capture_vk)));
-    const bool rs_key_fired = have_rs_key && ((rs_key.vk == VK_SNAPSHOT)
-        ? snap_event
-        : rt->is_key_pressed(rs_key.vk));
+    // Track physical key-down state so holding a non-PrintScreen key does not repeat-trigger captures.
+    bool cap_key_fired = false;
+    if (s.capture_vk == VK_SNAPSHOT) {
+        cap_key_fired = snap_event;
+        g_tracked_cap_vk = VK_SNAPSHOT;
+        g_cap_key_was_down = false;
+    } else if (s.capture_vk > 0) {
+        if (g_tracked_cap_vk != s.capture_vk) {
+            g_tracked_cap_vk = s.capture_vk;
+            g_cap_key_was_down = false;
+        }
+        const bool raw_down = raw_async_key_down(s.capture_vk);
+        if (!raw_down) {
+            g_cap_key_was_down = false;
+        }
+        cap_key_fired = rt->is_key_pressed(static_cast<uint32_t>(s.capture_vk)) && !g_cap_key_was_down;
+        if (cap_key_fired && raw_down) {
+            g_cap_key_was_down = true;
+        }
+    } else {
+        g_tracked_cap_vk = 0;
+        g_cap_key_was_down = false;
+    }
+
+    bool rs_key_fired = false;
+    if (have_rs_key) {
+        if (rs_key.vk == VK_SNAPSHOT) {
+            rs_key_fired = snap_event;
+            g_tracked_rs_vk = VK_SNAPSHOT;
+            g_rs_key_was_down = false;
+        } else {
+            if (g_tracked_rs_vk != rs_key.vk) {
+                g_tracked_rs_vk = rs_key.vk;
+                g_rs_key_was_down = false;
+            }
+            const bool raw_down = raw_async_key_down(static_cast<int>(rs_key.vk));
+            if (!raw_down) {
+                g_rs_key_was_down = false;
+            }
+            rs_key_fired = rt->is_key_pressed(rs_key.vk) && !g_rs_key_was_down;
+            if (rs_key_fired && raw_down) {
+                g_rs_key_was_down = true;
+            }
+        }
+    } else {
+        g_tracked_rs_vk = 0;
+        g_rs_key_was_down = false;
+    }
 
     if (!cap_key_fired && !rs_key_fired) {
+        if (track_snap) {
+            g_prev_frame_mods = sample_hotkey_modifiers(rt);
+            g_prev_mods_time = now;
+            g_has_prev_mods = true;
+        } else {
+            g_has_prev_mods = false;
+        }
         return false;
     }
 
-    const ModifierState mods = sample_hotkey_modifiers(rt);
-    if (cap_key_fired && modifiers_match_hotkey(mods, s.capture_ctrl, s.capture_shift, s.capture_alt_mode)) {
+    const ModifierState live_mods = sample_hotkey_modifiers(rt);
+    // Preserve prior-frame modifiers on keyup-only Print Screen taps when the user released the modifier first.
+    const bool carry_prev =
+        snap_from_release &&
+        !has_any_modifier(live_mods) &&
+        g_has_prev_mods &&
+        has_any_modifier(g_prev_frame_mods) &&
+        (now - g_prev_mods_time) <= kSnapReleaseModWindow;
+    const ModifierState snap_mods = carry_prev ? g_prev_frame_mods : live_mods;
+
+    g_prev_frame_mods = live_mods;
+    g_prev_mods_time = now;
+    g_has_prev_mods = track_snap;
+
+    const ModifierState &cap_mods = (s.capture_vk == VK_SNAPSHOT) ? snap_mods : live_mods;
+    if (cap_key_fired && modifiers_match_hotkey(cap_mods, s.capture_ctrl, s.capture_shift, s.capture_alt_mode)) {
         return true;
     }
     if (rs_key_fired) {
+        const ModifierState &rs_mods = (rs_key.vk == VK_SNAPSHOT) ? snap_mods : live_mods;
         const CaptureAltMode rs_alt = rs_key.alt ? CaptureAltMode::Any : CaptureAltMode::Off;
-        if (modifiers_match_hotkey(mods, rs_key.ctrl, rs_key.shift, rs_alt)) {
+        if (modifiers_match_hotkey(rs_mods, rs_key.ctrl, rs_key.shift, rs_alt)) {
             return true;
         }
     }

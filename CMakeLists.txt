@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(screenshots_unchained VERSION 1.0.0 LANGUAGES C CXX)
+project(screenshots_unchained VERSION 1.0.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -171,7 +171,12 @@ target_link_options(screenshots_unchained PRIVATE
 set_target_properties(screenshots_unchained PROPERTIES SUFFIX ".addon64")
 
 add_executable(screenshots_unchained_tests
-    tests/test_encoders_and_math.cpp
+    tests/test_main.cpp
+    tests/test_color_math.cpp
+    tests/test_config_hotkeys.cpp
+    tests/test_encoders_core.cpp
+    tests/test_exr_and_depth.cpp
+    tests/test_encoder_edges.cpp
     src/encoders.cpp
     src/config.cpp
     src/hotkey_input.cpp)

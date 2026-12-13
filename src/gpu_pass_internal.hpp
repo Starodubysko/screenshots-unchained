@@ -55,7 +55,36 @@ struct D3D11StateGuard {
     ID3D11DepthStencilState *depth = nullptr;
     UINT stencil_ref = 0;
 
+    D3D11StateGuard() = default;
+    ~D3D11StateGuard() { release(); }
+    D3D11StateGuard(const D3D11StateGuard &) = delete;
+    D3D11StateGuard &operator=(const D3D11StateGuard &) = delete;
+
+    void release() {
+        auto rel = [](auto *&p) {
+            if (p != nullptr) {
+                p->Release();
+                p = nullptr;
+            }
+        };
+        rel(dsv);
+        rel(layout);
+        rel(vs);
+        rel(hs);
+        rel(ds);
+        rel(gs);
+        rel(ps);
+        rel(rs);
+        rel(blend);
+        rel(depth);
+        for (auto *&p : cbs) rel(p);
+        for (auto *&p : rtvs) rel(p);
+        for (auto *&p : uavs) rel(p);
+        for (auto *&p : srvs) rel(p);
+    }
+
     void capture(ID3D11DeviceContext *c) {
+        release();
         c->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
         active_rtvs = 0;
         for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
@@ -94,6 +123,9 @@ struct D3D11StateGuard {
     }
 
     void restore(ID3D11DeviceContext *c) {
+        // Unbind temporary SRVs first so restoring RTVs/DSV avoids D3D11 OM/PS read-write hazards.
+        ID3D11ShaderResourceView *null_srvs[2] = {};
+        c->PSSetShaderResources(0, 2, null_srvs);
         if (has_uav) {
             UINT keep_counts[D3D11_PS_CS_UAV_REGISTER_COUNT];
             std::fill(std::begin(keep_counts), std::end(keep_counts), static_cast<UINT>(-1));
@@ -123,22 +155,7 @@ struct D3D11StateGuard {
         c->OMSetBlendState(blend, blend_factor, sample_mask);
         c->OMSetDepthStencilState(depth, stencil_ref);
 
-        IUnknown *singles[] = {dsv, layout, vs, hs, ds, gs, ps, rs, blend, depth};
-        for (IUnknown *p : singles) {
-            if (p != nullptr) p->Release();
-        }
-        for (IUnknown *p : cbs) {
-            if (p != nullptr) p->Release();
-        }
-        for (IUnknown *p : rtvs) {
-            if (p != nullptr) p->Release();
-        }
-        for (IUnknown *p : uavs) {
-            if (p != nullptr) p->Release();
-        }
-        for (IUnknown *p : srvs) {
-            if (p != nullptr) p->Release();
-        }
+        release();
     }
 };
 

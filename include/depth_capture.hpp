@@ -12,8 +12,8 @@ void on_depth_destroy_swapchain(reshade::api::swapchain *sc);
 void on_depth_destroy_command_queue(reshade::api::command_queue *queue);
 void on_depth_destroy_device(reshade::api::device *dev);
 
-bool wants_exr_depth_capture(reshade::api::swapchain *sc, reshade::api::resource back_buffer);
-reshade::api::resource prepare_exr_depth_copy(
+bool wants_depth_capture(reshade::api::swapchain *sc, reshade::api::resource back_buffer);
+reshade::api::resource prepare_depth_copy(
     reshade::api::effect_runtime *runtime,
     reshade::api::command_queue *queue,
     reshade::api::command_list *cmd,

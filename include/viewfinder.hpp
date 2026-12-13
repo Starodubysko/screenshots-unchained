@@ -1,6 +1,7 @@
 #pragma once
 
 #include <reshade.hpp>
+#include <cmath>
 #include <cstdint>
 
 namespace su {
@@ -82,5 +83,15 @@ ViewfinderTelemetry get_viewfinder_telemetry();
 const char *viewfinder_shader_path_label(ViewfinderShaderPath path);
 const char *viewfinder_exec_path_label(ViewfinderExecPath path);
 const char *viewfinder_init_error_label(ViewfinderInitError err);
+
+// Guard against restoring our own scRGB overlay patch signature left behind by an unclean exit.
+inline bool sanitize_saved_overlay_style(int &color_space, float &brightness) noexcept {
+    if (color_space == 2 && std::isfinite(brightness) && std::fabs(brightness - 80.0f) < 0.5f) {
+        color_space = 0;
+        brightness = 203.0f;
+        return true;
+    }
+    return false;
+}
 
 } // namespace su

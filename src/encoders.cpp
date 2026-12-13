@@ -127,7 +127,8 @@ struct BelowNormalJxlPool {
         uint32_t start_range,
         uint32_t end_range) {
         auto *pool = static_cast<BelowNormalJxlPool *>(runner_opaque);
-        if (pool == nullptr || pool->workers_.empty() || end_range <= start_range + 1u) {
+        if (pool == nullptr || pool->workers_.empty() ||
+            end_range <= start_range || (end_range - start_range) <= 1u) {
             const JxlParallelRetCode rc = init(jpegxl_opaque, 1u);
             if (rc != JXL_PARALLEL_RET_SUCCESS) {
                 return rc;
@@ -252,11 +253,52 @@ std::filesystem::path companion_sdr_path(const std::filesystem::path &hdr_path, 
     return hdr_path.parent_path() / (sdr_stem + ext);
 }
 
+std::filesystem::path companion_depth_path(const std::filesystem::path &primary_path) {
+    const std::wstring stem = primary_path.stem().wstring();
+    std::wstring depth_stem;
+    if (stem.size() >= 4 &&
+        (stem.compare(stem.size() - 4, 4, L"_hdr") == 0 ||
+         stem.compare(stem.size() - 4, 4, L"_sdr") == 0)) {
+        depth_stem = stem.substr(0, stem.size() - 4) + L"_depth";
+    } else {
+        depth_stem = stem + L"_depth";
+    }
+    return primary_path.parent_path() / (depth_stem + L".png");
+}
+
 struct EncodeIoDetail {
     EncodeErrorStage stage = EncodeErrorStage::None;
     uint32_t os_error = 0;
     std::filesystem::path final_path;
 };
+
+// Win32 file APIs cap non-prefixed paths at MAX_PATH (260) unless extended-length prefixed.
+std::wstring to_win32_io_path(const std::filesystem::path &path) {
+    const std::wstring &raw = path.native();
+    if (raw.empty() || raw.rfind(L"\\\\?\\", 0) == 0 || raw.rfind(L"\\\\.\\", 0) == 0) {
+        return raw;
+    }
+    DWORD needed = GetFullPathNameW(raw.c_str(), 0, nullptr, nullptr);
+    if (needed == 0) {
+        return raw;
+    }
+    std::wstring full(needed, L'\0');
+    const DWORD written = GetFullPathNameW(raw.c_str(), needed, full.data(), nullptr);
+    if (written == 0 || written >= needed) {
+        return raw;
+    }
+    full.resize(written);
+    if (full.size() < 248u || full.rfind(L"\\\\?\\", 0) == 0 || full.rfind(L"\\\\.\\", 0) == 0) {
+        return raw;
+    }
+    if (full.size() >= 2u && full[0] == L'\\' && full[1] == L'\\') {
+        return L"\\\\?\\UNC\\" + full.substr(2);
+    }
+    if (full.size() >= 2u && full[1] == L':') {
+        return L"\\\\?\\" + full;
+    }
+    return raw;
+}
 
 std::filesystem::path make_temp_path(const std::filesystem::path &target) {
     static std::atomic<uint64_t> counter{0};
@@ -271,20 +313,23 @@ bool atomic_rename(
     const std::filesystem::path &dst,
     EncodeIoDetail &io,
     std::string &error) {
-    if (MoveFileExW(tmp.c_str(), dst.c_str(), 0) != 0) {
+    const std::wstring tmp_w = to_win32_io_path(tmp);
+    const std::wstring dst_w = to_win32_io_path(dst);
+    if (MoveFileExW(tmp_w.c_str(), dst_w.c_str(), 0) != 0) {
         io.final_path = dst;
         return true;
     }
     DWORD err = GetLastError();
     if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) {
-        const DWORD dst_attrs = GetFileAttributesW(dst.c_str());
+        const DWORD dst_attrs = GetFileAttributesW(dst_w.c_str());
         if (dst_attrs != INVALID_FILE_ATTRIBUTES && (dst_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
             const std::filesystem::path parent = dst.parent_path();
             const std::wstring stem = dst.stem().wstring();
             const std::wstring ext = dst.extension().wstring();
             for (uint32_t suffix = 1u; suffix <= 999u; ++suffix) {
                 std::filesystem::path candidate = parent / (stem + L"_" + std::to_wstring(suffix) + ext);
-                if (MoveFileExW(tmp.c_str(), candidate.c_str(), 0) != 0) {
+                const std::wstring cand_w = to_win32_io_path(candidate);
+                if (MoveFileExW(tmp_w.c_str(), cand_w.c_str(), 0) != 0) {
                     io.final_path = std::move(candidate);
                     return true;
                 }
@@ -298,7 +343,7 @@ bool atomic_rename(
     io.stage = EncodeErrorStage::AtomicRename;
     io.os_error = static_cast<uint32_t>(err);
     error = "could not finalize output file (error " + std::to_string(err) + ")";
-    DeleteFileW(tmp.c_str());
+    DeleteFileW(tmp_w.c_str());
     return false;
 }
 
@@ -308,19 +353,20 @@ bool write_bytes_atomic(
     size_t size,
     EncodeIoDetail &io,
     std::string &error) {
-    if (path.empty()) {
+    if (path.empty() || path.filename().empty()) {
         io.stage = EncodeErrorStage::InvalidInput;
         error = "empty output path";
         return false;
     }
     std::error_code ec;
     if (!path.parent_path().empty()) {
-        std::filesystem::create_directories(path.parent_path(), ec);
+        std::filesystem::create_directories(std::filesystem::path(to_win32_io_path(path.parent_path())), ec);
     }
     const std::filesystem::path tmp = make_temp_path(path);
+    const std::wstring tmp_w = to_win32_io_path(tmp);
 
     HANDLE h = CreateFileW(
-        tmp.c_str(),
+        tmp_w.c_str(),
         GENERIC_WRITE,
         0,
         nullptr,
@@ -353,7 +399,7 @@ bool write_bytes_atomic(
         if (write_err == 0) {
             write_err = GetLastError();
         }
-        DeleteFileW(tmp.c_str());
+        DeleteFileW(tmp_w.c_str());
         io.stage = EncodeErrorStage::FileWrite;
         io.os_error = static_cast<uint32_t>(write_err);
         error = "file write incomplete (check free disk space)";
@@ -522,13 +568,17 @@ color::float3 decode_pixel_to_bt709_nits(const RawCaptureData &raw, size_t idx) 
 
     switch (raw.dxgi_format) {
     case 10: { // DXGI_FORMAT_R16G16B16A16_FLOAT
-        const uint16_t *p = reinterpret_cast<const uint16_t *>(ptr);
+        uint16_t p[3] = {};
+        std::memcpy(p, ptr, sizeof(p));
         const float3 v = {
             sanitize_finite(half_to_float(p[0])),
             sanitize_finite(half_to_float(p[1])),
             sanitize_finite(half_to_float(p[2]))};
         if (raw.color_kind == SourceColorKind::ScRgb) {
             return v * kScRgbUnitNits;
+        }
+        if (raw.color_kind == SourceColorKind::Hdr10Pq) {
+            return bt2020_to_bt709(pq_to_nits3(v));
         }
         return (raw.sdr_is_linear ? v : srgb_to_linear(v)) * kDiffuseWhiteNits;
     }
@@ -575,7 +625,8 @@ color::float3 decode_sdr_pixel_to_srgb01(const RawCaptureData &raw, size_t idx) 
     const uint8_t *ptr = raw.pixels.data() + idx * raw.pixel_stride;
     switch (raw.dxgi_format) {
     case 10: {
-        const uint16_t *p = reinterpret_cast<const uint16_t *>(ptr);
+        uint16_t p[3] = {};
+        std::memcpy(p, ptr, sizeof(p));
         const float3 v = {
             sanitize_finite(half_to_float(p[0])),
             sanitize_finite(half_to_float(p[1])),
@@ -795,7 +846,7 @@ void build_hdr_pq(
                 } else {
                     const float3 nits709 = decode_pixel_to_bt709_nits(raw, idx);
                     const float3 nits2020 = max3(bt709_to_bt2020(nits709), 0.0f);
-                    const float px_max = std::max({nits2020.x, nits2020.y, nits2020.z});
+                    const float px_max = std::min(std::max({nits2020.x, nits2020.y, nits2020.z}), kPqPeakNits);
                     if (std::isfinite(px_max)) {
                         local_max = std::max(local_max, px_max);
                         local_sum += std::max(px_max, 0.0f);
@@ -880,9 +931,39 @@ void build_exr_planes(
 }
 
 uint64_t get_file_size(const std::filesystem::path &p) {
-    std::error_code ec;
-    const auto sz = std::filesystem::file_size(p, ec);
-    return ec ? 0 : static_cast<uint64_t>(sz);
+    if (p.empty()) {
+        return 0;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    const std::wstring p_w = to_win32_io_path(p);
+    if (!GetFileAttributesExW(p_w.c_str(), GetFileExInfoStandard, &data)) {
+        return 0;
+    }
+    return (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | static_cast<uint64_t>(data.nFileSizeLow);
+}
+
+void build_depth_gray16_be(
+    const std::vector<float> &depth_z,
+    uint32_t width,
+    uint32_t height,
+    std::vector<uint8_t> &out_gray16_be,
+    uint32_t max_threads = 2u) {
+    const size_t px_count = static_cast<size_t>(width) * height;
+    out_gray16_be.resize(px_count * 2u);
+    parallel_for_rows(height, max_threads, [&](uint32_t, uint32_t y0, uint32_t y1) {
+        for (uint32_t y = y0; y < y1; ++y) {
+            const size_t row_start = static_cast<size_t>(y) * width;
+            for (uint32_t x = 0; x < width; ++x) {
+                const size_t idx = row_start + x;
+                const float z = std::isfinite(depth_z[idx])
+                    ? std::clamp(depth_z[idx], 0.0f, 1.0f)
+                    : 0.0f;
+                const uint16_t q = static_cast<uint16_t>(
+                    std::clamp(std::lround(z * 65535.0f), 0L, 65535L));
+                write_be16(out_gray16_be.data() + idx * 2u, q);
+            }
+        }
+    });
 }
 
 std::string jxl_error_detail(JxlEncoder *enc, const char *base_msg) {
@@ -891,6 +972,48 @@ std::string jxl_error_detail(JxlEncoder *enc, const char *base_msg) {
     }
     const JxlEncoderError err = JxlEncoderGetError(enc);
     return std::string(base_msg) + " (code " + std::to_string(static_cast<int>(err)) + ")";
+}
+
+template <typename ExtraChunksFn>
+bool finalize_and_write_png(
+    const std::filesystem::path &path,
+    uint32_t width,
+    uint32_t height,
+    uint8_t bit_depth,
+    uint8_t color_type,
+    const std::vector<uint8_t> &zlib_data,
+    ExtraChunksFn &&append_extra_chunks,
+    EncodeIoDetail &io,
+    std::string &error) {
+    std::vector<uint8_t> png;
+    png.reserve(zlib_data.size() + 512);
+    static constexpr uint8_t kSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    png.insert(png.end(), kSig, kSig + 8);
+
+    uint8_t ihdr[13] = {};
+    write_be32_at(ihdr + 0, width);
+    write_be32_at(ihdr + 4, height);
+    ihdr[8] = bit_depth;
+    ihdr[9] = color_type;
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    append_png_chunk(png, "IHDR", ihdr, sizeof(ihdr));
+
+    append_extra_chunks(png);
+
+    constexpr size_t kMaxIdatChunk = 1048576u;
+    if (zlib_data.empty()) {
+        append_png_chunk(png, "IDAT", nullptr, 0);
+    } else {
+        for (size_t off = 0; off < zlib_data.size(); off += kMaxIdatChunk) {
+            const size_t chunk_len = std::min(kMaxIdatChunk, zlib_data.size() - off);
+            append_png_chunk(png, "IDAT", zlib_data.data() + off, chunk_len);
+        }
+    }
+    append_png_chunk(png, "IEND", nullptr, 0);
+
+    return write_bytes_atomic(path, png.data(), png.size(), io, error);
 }
 
 bool encode_png_rgb_impl(
@@ -924,84 +1047,90 @@ bool encode_png_rgb_impl(
         return false;
     }
 
-    std::vector<uint8_t> png;
-    png.reserve(zlib_data.size() + 512);
-    static constexpr uint8_t kSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
-    png.insert(png.end(), kSig, kSig + 8);
-
-    uint8_t ihdr[13] = {};
-    write_be32_at(ihdr + 0, width);
-    write_be32_at(ihdr + 4, height);
-    ihdr[8] = bit_depth;
-    ihdr[9] = 2; // RGB
-    ihdr[10] = 0;
-    ihdr[11] = 0;
-    ihdr[12] = 0;
-    append_png_chunk(png, "IHDR", ihdr, sizeof(ihdr));
-
-    if (write_srgb_chunk) {
-        const uint8_t intent = 0; // Perceptual
-        append_png_chunk(png, "sRGB", &intent, 1);
-    }
-
-    if (write_hdr_chunks) {
-        const uint8_t cicp[4] = {9, 16, 0, 1}; // BT.2020, ST.2084 PQ, full range
-        append_png_chunk(png, "cICP", cicp, sizeof(cicp));
-
-        // PNG cHRM order: white, red, green, blue (1e-5 units)
-        uint8_t chrm[32] = {};
-        write_be32_at(chrm + 0, 31270u);
-        write_be32_at(chrm + 4, 32900u);
-        write_be32_at(chrm + 8, 70800u);
-        write_be32_at(chrm + 12, 29200u);
-        write_be32_at(chrm + 16, 17000u);
-        write_be32_at(chrm + 20, 79700u);
-        write_be32_at(chrm + 24, 13100u);
-        write_be32_at(chrm + 28, 4600u);
-        append_png_chunk(png, "cHRM", chrm, sizeof(chrm));
-
-        const float safe_peak = color::sanitize_finite(reported_peak_nits);
-        const float safe_min = color::sanitize_finite(reported_min_nits);
-        const float safe_cll = color::sanitize_finite(max_cll_nits);
-        const float safe_fall = color::sanitize_finite(max_fall_nits);
-
-        // SMPTE ST.2086 mDCV order: red, green, blue, white (2e-5 units)
-        uint8_t mdcv[24] = {};
-        write_be16(mdcv + 0, 35400u);
-        write_be16(mdcv + 2, 14600u);
-        write_be16(mdcv + 4, 8500u);
-        write_be16(mdcv + 6, 39850u);
-        write_be16(mdcv + 8, 6550u);
-        write_be16(mdcv + 10, 2300u);
-        write_be16(mdcv + 12, 15635u);
-        write_be16(mdcv + 14, 16450u);
-        const float clamped_peak = std::clamp(std::max(safe_peak, safe_cll), 1.0f, 10000.0f);
-        const uint32_t mdcv_max = static_cast<uint32_t>(clamped_peak * 10000.0f + 0.5f);
-        const uint32_t mdcv_min = static_cast<uint32_t>(std::clamp(safe_min, 0.0001f, 10.0f) * 10000.0f + 0.5f);
-        write_be32_at(mdcv + 16, mdcv_max);
-        write_be32_at(mdcv + 20, mdcv_min);
-        append_png_chunk(png, "mDCV", mdcv, sizeof(mdcv));
-
-        uint8_t clli[8] = {};
-        const uint32_t cll_q = static_cast<uint32_t>(std::clamp(safe_cll, 0.0f, 10000.0f) * 10000.0f + 0.5f);
-        const uint32_t fall_q = static_cast<uint32_t>(std::clamp(safe_fall, 0.0f, 10000.0f) * 10000.0f + 0.5f);
-        write_be32_at(clli + 0, cll_q);
-        write_be32_at(clli + 4, fall_q);
-        append_png_chunk(png, "cLLI", clli, sizeof(clli));
-    }
-
-    constexpr size_t kMaxIdatChunk = 1048576u;
-    if (zlib_data.empty()) {
-        append_png_chunk(png, "IDAT", nullptr, 0);
-    } else {
-        for (size_t off = 0; off < zlib_data.size(); off += kMaxIdatChunk) {
-            const size_t chunk_len = std::min(kMaxIdatChunk, zlib_data.size() - off);
-            append_png_chunk(png, "IDAT", zlib_data.data() + off, chunk_len);
+    return finalize_and_write_png(path, width, height, bit_depth, 2, zlib_data, [&](std::vector<uint8_t> &png) {
+        if (write_srgb_chunk) {
+            const uint8_t intent = 0; // Perceptual
+            append_png_chunk(png, "sRGB", &intent, 1);
         }
-    }
-    append_png_chunk(png, "IEND", nullptr, 0);
 
-    return write_bytes_atomic(path, png.data(), png.size(), io, error);
+        if (write_hdr_chunks) {
+            const uint8_t cicp[4] = {9, 16, 0, 1}; // BT.2020, ST.2084 PQ, full range
+            append_png_chunk(png, "cICP", cicp, sizeof(cicp));
+
+            // PNG cHRM order: white, red, green, blue (1e-5 units)
+            uint8_t chrm[32] = {};
+            write_be32_at(chrm + 0, 31270u);
+            write_be32_at(chrm + 4, 32900u);
+            write_be32_at(chrm + 8, 70800u);
+            write_be32_at(chrm + 12, 29200u);
+            write_be32_at(chrm + 16, 17000u);
+            write_be32_at(chrm + 20, 79700u);
+            write_be32_at(chrm + 24, 13100u);
+            write_be32_at(chrm + 28, 4600u);
+            append_png_chunk(png, "cHRM", chrm, sizeof(chrm));
+
+            const float safe_peak = color::sanitize_finite(reported_peak_nits);
+            const float safe_min = color::sanitize_finite(reported_min_nits);
+            const float safe_cll = color::sanitize_finite(max_cll_nits);
+            const float safe_fall = color::sanitize_finite(max_fall_nits);
+
+            // SMPTE ST.2086 mDCV order: red, green, blue, white (2e-5 units)
+            uint8_t mdcv[24] = {};
+            write_be16(mdcv + 0, 35400u);
+            write_be16(mdcv + 2, 14600u);
+            write_be16(mdcv + 4, 8500u);
+            write_be16(mdcv + 6, 39850u);
+            write_be16(mdcv + 8, 6550u);
+            write_be16(mdcv + 10, 2300u);
+            write_be16(mdcv + 12, 15635u);
+            write_be16(mdcv + 14, 16450u);
+            const float clamped_peak = std::clamp(std::max(safe_peak, safe_cll), 1.0f, 10000.0f);
+            const uint32_t mdcv_max = static_cast<uint32_t>(static_cast<double>(clamped_peak) * 10000.0 + 0.5);
+            const uint32_t mdcv_min_raw = static_cast<uint32_t>(
+                static_cast<double>(std::clamp(safe_min, 0.0001f, 10.0f)) * 10000.0 + 0.5);
+            const uint32_t mdcv_min = std::min(mdcv_min_raw, mdcv_max - 1u);
+            write_be32_at(mdcv + 16, mdcv_max);
+            write_be32_at(mdcv + 20, mdcv_min);
+            append_png_chunk(png, "mDCV", mdcv, sizeof(mdcv));
+
+            uint8_t clli[8] = {};
+            const uint32_t cll_q = static_cast<uint32_t>(
+                static_cast<double>(std::clamp(safe_cll, 0.0f, 10000.0f)) * 10000.0 + 0.5);
+            const uint32_t fall_q = static_cast<uint32_t>(
+                static_cast<double>(std::clamp(safe_fall, 0.0f, 10000.0f)) * 10000.0 + 0.5);
+            write_be32_at(clli + 0, cll_q);
+            write_be32_at(clli + 4, fall_q);
+            append_png_chunk(png, "cLLI", clli, sizeof(clli));
+        }
+    }, io, error);
+}
+
+bool encode_png_gray16_impl(
+    const std::filesystem::path &path,
+    uint32_t width,
+    uint32_t height,
+    const uint8_t *gray16_be,
+    EncodeIoDetail &io,
+    std::string &error,
+    uint32_t max_threads) {
+    if (width == 0 || height == 0 || gray16_be == nullptr) {
+        io.stage = EncodeErrorStage::InvalidInput;
+        error = "invalid PNG depth encode arguments";
+        return false;
+    }
+
+    std::vector<uint8_t> zlib_data;
+    if (!compress_png_scanlines(width, height, 2u, gray16_be, zlib_data, error, max_threads)) {
+        io.stage = EncodeErrorStage::CodecEncode;
+        return false;
+    }
+
+    return finalize_and_write_png(path, width, height, 16, 0, zlib_data, [](std::vector<uint8_t> &png) {
+        // Linear gamma (1.0 = 100000 in 1e-5 units) keeps color-managed editors from warping linear Z.
+        uint8_t gama[4] = {};
+        write_be32_at(gama, 100000u);
+        append_png_chunk(png, "gAMA", gama, sizeof(gama));
+    }, io, error);
 }
 
 bool encode_exr_fp16_impl(
@@ -1117,6 +1246,24 @@ bool encode_exr_fp16_impl(
     constexpr const char *software = "Screenshots Unchained " SU_VERSION_STR;
 
     std::vector<EXRAttribute> attrs;
+    struct ExrHeaderGuard {
+        EXRHeader *hdr = nullptr;
+        std::vector<EXRAttribute> *attr_list = nullptr;
+        ~ExrHeaderGuard() {
+            if (attr_list != nullptr) {
+                for (auto &a : *attr_list) {
+                    std::free(a.value);
+                }
+            }
+            if (hdr != nullptr) {
+                std::free(hdr->channels);
+                std::free(hdr->pixel_types);
+                std::free(hdr->requested_pixel_types);
+            }
+        }
+    } hdr_guard{&header, &attrs};
+    attrs.reserve(4);
+
     auto push_attr = [&](const char *name, const char *type, const void *data, size_t sz) {
         EXRAttribute a{};
         strncpy_s(a.name, sizeof(a.name), name, _TRUNCATE);
@@ -1139,13 +1286,6 @@ bool encode_exr_fp16_impl(
     unsigned char *exr_mem = nullptr;
     const char *terr = nullptr;
     const size_t exr_size = SaveEXRImageToMemory(&image, &header, &exr_mem, &terr);
-
-    for (auto &a : attrs) {
-        std::free(a.value);
-    }
-    std::free(header.channels);
-    std::free(header.pixel_types);
-    std::free(header.requested_pixel_types);
 
     struct FreeMemGuard {
         unsigned char *ptr = nullptr;
@@ -1378,7 +1518,7 @@ bool encode_and_write_capture(
         error = "invalid pixel stride for capture format";
         return false;
     }
-    if (opts.output_path.empty()) {
+    if (opts.output_path.empty() || opts.output_path.filename().empty()) {
         stats.error_stage = EncodeErrorStage::InvalidInput;
         error = "empty output path";
         return false;
@@ -1392,11 +1532,15 @@ bool encode_and_write_capture(
     }
     const auto t0 = std::chrono::steady_clock::now();
 
+    const size_t px_count = static_cast<size_t>(raw.width) * raw.height;
     const bool want_sdr_copy = (raw.color_kind != SourceColorKind::Srgb) &&
         (opts.sdr_copy_format != SdrCopyFormat::Off) &&
         is_hdr_export_format(opts.export_format);
-    const uint32_t primary_threads = want_sdr_copy ? 4u : 8u;
+    const bool has_valid_depth = opts.include_depth && (raw.depth_z.size() == px_count);
+    const bool want_depth_copy = has_valid_depth && (opts.export_format != ExportFormat::ExrHdr16);
+    const uint32_t primary_threads = want_sdr_copy ? 4u : (want_depth_copy ? 6u : 8u);
     const uint32_t companion_threads = 4u;
+    const uint32_t depth_threads = 2u;
 
     std::filesystem::path sdr_path;
     EncodeIoDetail sdr_io;
@@ -1449,6 +1593,41 @@ bool encode_and_write_capture(
         });
     }
 
+    std::filesystem::path depth_path;
+    EncodeIoDetail depth_io;
+    uint64_t depth_bytes = 0;
+    std::string depth_err;
+    std::jthread depth_thread;
+    if (want_depth_copy) {
+        depth_path = companion_depth_path(opts.output_path);
+        depth_thread = std::jthread([&] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            bool depth_ok = false;
+            try {
+                std::vector<uint8_t> gray16_be;
+                build_depth_gray16_be(raw.depth_z, raw.width, raw.height, gray16_be, depth_threads);
+                depth_ok = encode_png_gray16_impl(
+                    depth_path, raw.width, raw.height, gray16_be.data(),
+                    depth_io, depth_err, depth_threads);
+            } catch (const std::bad_alloc &) {
+                depth_ok = false;
+                depth_io.stage = EncodeErrorStage::OutOfMemory;
+                depth_err = "out of memory encoding depth map";
+            } catch (const std::exception &e) {
+                depth_ok = false;
+                depth_err = e.what();
+            } catch (...) {
+                depth_ok = false;
+                depth_err = "unexpected exception encoding depth map";
+            }
+            if (depth_ok) {
+                depth_bytes = get_file_size(depth_io.final_path);
+            } else if (depth_err.empty()) {
+                depth_err = "unknown depth map error";
+            }
+        });
+    }
+
     EncodeIoDetail primary_io;
     bool ok = false;
     try {
@@ -1475,10 +1654,7 @@ bool encode_and_write_capture(
         case ExportFormat::ExrHdr16: {
             std::vector<uint16_t> pb, pg, pr;
             build_exr_planes(raw, opts.exr_primaries, pb, pg, pr, primary_threads);
-            const size_t px_count = static_cast<size_t>(raw.width) * raw.height;
-            const float *pz = (opts.exr_include_depth && raw.depth_z.size() == px_count)
-                ? raw.depth_z.data()
-                : nullptr;
+            const float *pz = has_valid_depth ? raw.depth_z.data() : nullptr;
             ok = encode_exr_fp16_impl(
                 opts.output_path, raw.width, raw.height,
                 pb.data(), pg.data(), pr.data(), pz,
@@ -1537,22 +1713,38 @@ bool encode_and_write_capture(
     if (sdr_thread.joinable()) {
         sdr_thread.join();
     }
+    if (depth_thread.joinable()) {
+        depth_thread.join();
+    }
 
     if (!ok) {
         stats.error_stage = primary_io.stage;
         stats.last_os_error = primary_io.os_error;
-        if (want_sdr_copy && sdr_bytes > 0 && !sdr_io.final_path.empty()) {
-            DeleteFileW(sdr_io.final_path.c_str());
+        if (want_sdr_copy && !sdr_io.final_path.empty()) {
+            const std::wstring sdr_w = to_win32_io_path(sdr_io.final_path);
+            DeleteFileW(sdr_w.c_str());
+        }
+        if (want_depth_copy && !depth_io.final_path.empty()) {
+            const std::wstring depth_w = to_win32_io_path(depth_io.final_path);
+            DeleteFileW(depth_w.c_str());
         }
         return false;
     }
     stats.error_stage = EncodeErrorStage::None;
-    stats.last_os_error = 0;
+    stats.last_os_error = !sdr_err.empty()
+        ? sdr_io.os_error
+        : (!depth_err.empty() ? depth_io.os_error : 0u);
     stats.written_primary_path = primary_io.final_path;
     stats.primary_bytes = get_file_size(primary_io.final_path);
     stats.written_sdr_copy_path = (sdr_bytes > 0) ? sdr_io.final_path : std::filesystem::path{};
     stats.sdr_copy_bytes = sdr_bytes;
     stats.sdr_copy_error = std::move(sdr_err);
+    stats.written_depth_path = (depth_bytes > 0) ? depth_io.final_path : std::filesystem::path{};
+    stats.depth_copy_bytes = depth_bytes;
+    stats.depth_copy_error = std::move(depth_err);
+    if (opts.export_format != ExportFormat::ExrHdr16) {
+        stats.wrote_depth_z = (depth_bytes > 0);
+    }
 
     const auto t1 = std::chrono::steady_clock::now();
     stats.elapsed_seconds = std::chrono::duration<float>(t1 - t0).count();

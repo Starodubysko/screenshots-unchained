@@ -10,9 +10,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <limits>
 #include <mutex>
@@ -70,28 +72,120 @@ void rs_set_array(reshade::api::effect_runtime *rt, const char *section, const c
     reshade::set_config_value(rt, section, key, val, len);
 }
 
-bool read_int(reshade::api::effect_runtime *rt, const char *key, int &val, int lo, int hi) {
-    int tmp = val;
-    if (rs_get_value(rt, kConfigSection, key, tmp)) {
-        val = std::clamp(tmp, lo, hi);
+constexpr size_t kMaxConfigBufferBytes = 1024u * 1024u;
+
+std::string ascii_lower(std::string s) {
+    for (char &ch : s) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    return s;
+}
+
+std::string trim_ascii_ws(std::string s) {
+    auto is_ws = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    size_t b = 0;
+    while (b < s.size() && is_ws(static_cast<unsigned char>(s[b]))) ++b;
+    size_t e = s.size();
+    while (e > b && is_ws(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
+}
+
+bool rs_get_string_buffer(
+    reshade::api::effect_runtime *rt,
+    const char *section,
+    const char *key,
+    std::string &out) {
+    out.clear();
+    if (!has_reshade_host()) {
+        return false;
+    }
+    size_t sz = 0;
+    if (!rs_get_value(rt, section, key, nullptr, &sz) || sz > kMaxConfigBufferBytes) {
+        return false;
+    }
+    if (sz == 0) {
         return true;
     }
-    return false;
+    out.assign(sz, '\0');
+    size_t read_sz = sz;
+    if (!rs_get_value(rt, section, key, out.data(), &read_sz)) {
+        out.clear();
+        return false;
+    }
+    out.resize(std::min(read_sz, sz));
+    return true;
+}
+
+bool read_int(reshade::api::effect_runtime *rt, const char *key, int &val, int lo, int hi) {
+    char buf[64] = {};
+    size_t sz = sizeof(buf) - 1u;
+    if (!rs_get_value(rt, kConfigSection, key, buf, &sz)) {
+        return false;
+    }
+    buf[std::min(sz, sizeof(buf) - 1u)] = '\0';
+    const std::string t = trim_ascii_ws(buf);
+    if (t.empty()) {
+        return false;
+    }
+    errno = 0;
+    char *end = nullptr;
+    const long v = std::strtol(t.c_str(), &end, 10);
+    if (errno == ERANGE || end != t.c_str() + t.size() ||
+        v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) {
+        return false;
+    }
+    val = std::clamp(static_cast<int>(v), lo, hi);
+    return true;
 }
 
 bool read_float(reshade::api::effect_runtime *rt, const char *key, float &val, float lo, float hi) {
-    float tmp = val;
-    if (rs_get_value(rt, kConfigSection, key, tmp) && std::isfinite(tmp)) {
-        val = std::clamp(tmp, lo, hi);
-        return true;
+    char buf[64] = {};
+    size_t sz = sizeof(buf) - 1u;
+    if (!rs_get_value(rt, kConfigSection, key, buf, &sz)) {
+        return false;
     }
-    return false;
+    buf[std::min(sz, sizeof(buf) - 1u)] = '\0';
+    const std::string t = trim_ascii_ws(buf);
+    if (t.empty()) {
+        return false;
+    }
+    errno = 0;
+    char *end = nullptr;
+    const float v = std::strtof(t.c_str(), &end);
+    if (errno == ERANGE || end != t.c_str() + t.size() || !std::isfinite(v)) {
+        return false;
+    }
+    val = std::clamp(v, lo, hi);
+    return true;
 }
 
 bool read_bool(reshade::api::effect_runtime *rt, const char *key, bool &val) {
-    bool tmp = val;
-    if (rs_get_value(rt, kConfigSection, key, tmp)) {
-        val = tmp;
+    char buf[64] = {};
+    size_t sz = sizeof(buf) - 1u;
+    if (!rs_get_value(rt, kConfigSection, key, buf, &sz)) {
+        return false;
+    }
+    buf[std::min(sz, sizeof(buf) - 1u)] = '\0';
+    const std::string t = trim_ascii_ws(buf);
+    if (t.empty()) {
+        return false;
+    }
+    errno = 0;
+    char *end = nullptr;
+    const long v = std::strtol(t.c_str(), &end, 10);
+    if (errno != ERANGE && end == t.c_str() + t.size()) {
+        val = (v != 0);
+        return true;
+    }
+    const std::string low = ascii_lower(t);
+    if (low == "true") {
+        val = true;
+        return true;
+    }
+    if (low == "false") {
+        val = false;
         return true;
     }
     return false;
@@ -107,7 +201,7 @@ void write_settings_to_ini(const Settings &s, reshade::api::effect_runtime *rt) 
     rs_set_value(rt, kConfigSection, "ExrCompression", static_cast<int>(s.exr_compression));
     rs_set_value(rt, kConfigSection, "JxlQuality", static_cast<int>(s.jxl_quality));
     rs_set_value(rt, kConfigSection, "ExrPrimaries", static_cast<int>(s.exr_primaries));
-    rs_set_value(rt, kConfigSection, "ExrIncludeDepth", s.exr_include_depth);
+    rs_set_value(rt, kConfigSection, "IncludeDepth", s.include_depth);
     rs_set_value(rt, kConfigSection, "SdrCopyFormat", static_cast<int>(s.sdr_copy_format));
     rs_set_value(rt, kConfigSection, "SdrCopyAuto", s.sdr_copy_auto);
     rs_set_value(rt, kConfigSection, "SdrCopyDepth", static_cast<int>(s.sdr_copy_depth));
@@ -137,24 +231,6 @@ void write_settings_to_ini(const Settings &s, reshade::api::effect_runtime *rt) 
     rs_set_value(rt, kConfigSection, "DebugBypassViewfinder", s.debug_bypass_viewfinder);
 }
 
-std::string ascii_lower(std::string s) {
-    for (char &ch : s) {
-        if (ch >= 'A' && ch <= 'Z') {
-            ch = static_cast<char>(ch - 'A' + 'a');
-        }
-    }
-    return s;
-}
-
-std::string trim_ascii_ws(std::string s) {
-    auto is_ws = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
-    size_t b = 0;
-    while (b < s.size() && is_ws(static_cast<unsigned char>(s[b]))) ++b;
-    size_t e = s.size();
-    while (e > b && is_ws(static_cast<unsigned char>(s[e - 1]))) --e;
-    return s.substr(b, e - b);
-}
-
 std::vector<std::string> split_null_delimited_array(const char *buf, size_t len) {
     std::vector<std::string> out;
     if (buf == nullptr || len == 0) {
@@ -177,17 +253,22 @@ std::vector<std::string> split_null_delimited_array(const char *buf, size_t len)
 
 bool read_depth_preproc_bool(reshade::api::effect_runtime *rt, const char *name, bool fallback) {
     char buf[64] = {};
-    size_t sz = sizeof(buf);
-    if (!rt->get_preprocessor_definition(name, buf, &sz) || buf[0] == '\0') {
+    size_t sz = sizeof(buf) - 1u;
+    if (!rt->get_preprocessor_definition(name, buf, &sz)) {
+        return fallback;
+    }
+    buf[std::min(sz, sizeof(buf) - 1u)] = '\0';
+    if (buf[0] == '\0') {
         return fallback;
     }
     const std::string t = trim_ascii_ws(buf);
     if (t.empty()) {
         return fallback;
     }
+    errno = 0;
     char *end = nullptr;
     const double v = std::strtod(t.c_str(), &end);
-    if (end != t.c_str() && *trim_ascii_ws(end).c_str() == '\0') {
+    if (errno != ERANGE && end != t.c_str() && trim_ascii_ws(end).empty()) {
         return (v != 0.0);
     }
     const std::string low = ascii_lower(t);
@@ -198,24 +279,36 @@ bool read_depth_preproc_bool(reshade::api::effect_runtime *rt, const char *name,
 
 float read_depth_preproc_float(reshade::api::effect_runtime *rt, const char *name, float fallback) {
     char buf[64] = {};
-    size_t sz = sizeof(buf);
-    if (!rt->get_preprocessor_definition(name, buf, &sz) || buf[0] == '\0') {
+    size_t sz = sizeof(buf) - 1u;
+    if (!rt->get_preprocessor_definition(name, buf, &sz)) {
+        return fallback;
+    }
+    buf[std::min(sz, sizeof(buf) - 1u)] = '\0';
+    if (buf[0] == '\0') {
         return fallback;
     }
     const std::string t = trim_ascii_ws(buf);
     if (t.empty()) {
         return fallback;
     }
+    errno = 0;
     char *end = nullptr;
     const float v = std::strtof(t.c_str(), &end);
-    if (end == t.c_str() || !std::isfinite(v)) {
+    if (errno == ERANGE || end == t.c_str() || !std::isfinite(v)) {
+        return fallback;
+    }
+    const std::string tail = trim_ascii_ws(end);
+    if (!tail.empty() && tail != "f" && tail != "F") {
         return fallback;
     }
     return v;
 }
 
 float clamp_nonzero_scale(float s) {
-    if (!std::isfinite(s) || std::fabs(s) < 1e-4f) {
+    if (!std::isfinite(s)) {
+        return 1.0f;
+    }
+    if (std::fabs(s) < 1e-4f) {
         return (s < 0.0f) ? -1e-4f : 1.0f;
     }
     return s;
@@ -223,11 +316,19 @@ float clamp_nonzero_scale(float s) {
 
 std::filesystem::path get_base_dir() {
     if (has_reshade_host()) {
-        char base[4096] = {};
-        size_t len = sizeof(base);
-        reshade::get_reshade_base_path(base, &len);
-        if (base[0] != '\0') {
-            return utf8_to_path(base);
+        size_t len = 0;
+        reshade::get_reshade_base_path(nullptr, &len);
+        if (len > 1u && len <= kMaxConfigBufferBytes) {
+            std::string base(len, '\0');
+            size_t read_len = len;
+            reshade::get_reshade_base_path(base.data(), &read_len);
+            const size_t nul = base.find('\0');
+            if (nul != std::string::npos) {
+                base.resize(nul);
+            }
+            if (!base.empty()) {
+                return utf8_to_path(base);
+            }
         }
     }
     return get_process_exe_path().parent_path();
@@ -295,18 +396,33 @@ bool early_load_token_matches(
     return low == target_low || (!target_stem.empty() && stem == target_stem);
 }
 
+std::wstring to_win32_long_path(const std::filesystem::path &p) {
+    std::wstring w = p.lexically_normal().native();
+    if (w.size() < 248u || w.starts_with(L"\\\\?\\") || w.starts_with(L"\\\\.\\")) {
+        return w;
+    }
+    if (w.starts_with(L"\\\\")) {
+        return L"\\\\?\\UNC\\" + w.substr(2);
+    }
+    if (p.is_absolute()) {
+        return L"\\\\?\\" + w;
+    }
+    return w;
+}
+
 bool is_ini_file_writable(const std::filesystem::path &ini_path) {
     if (ini_path.empty()) {
         return false;
     }
-    const DWORD attrs = GetFileAttributesW(ini_path.c_str());
+    const std::wstring ini_w = to_win32_long_path(ini_path);
+    const DWORD attrs = GetFileAttributesW(ini_w.c_str());
     if (attrs != INVALID_FILE_ATTRIBUTES) {
         if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 || (attrs & FILE_ATTRIBUTE_READONLY) != 0) {
             return false;
         }
         HANDLE h = CreateFileW(
-            ini_path.c_str(),
-            FILE_APPEND_DATA,
+            ini_w.c_str(),
+            FILE_WRITE_DATA,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr,
             OPEN_EXISTING,
@@ -325,8 +441,9 @@ bool is_ini_file_writable(const std::filesystem::path &ini_path) {
     const std::filesystem::path probe = dir / (
         L".su_ini_probe_" + std::to_wstring(GetCurrentProcessId()) +
         L"_" + std::to_wstring(GetCurrentThreadId()) + L".tmp");
+    const std::wstring probe_w = to_win32_long_path(probe);
     HANDLE h = CreateFileW(
-        probe.c_str(),
+        probe_w.c_str(),
         GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
@@ -374,7 +491,8 @@ void apply_settings(const Settings &s, reshade::api::effect_runtime *runtime) {
 }
 
 std::string normalize_output_dir_input(const std::string &raw) {
-    std::string out = trim_ascii_ws(raw);
+    const size_t nul = raw.find('\0');
+    std::string out = trim_ascii_ws((nul != std::string::npos) ? raw.substr(0, nul) : raw);
     if (out.size() >= 2 && out.front() == '"' && out.back() == '"') {
         out = trim_ascii_ws(out.substr(1, out.size() - 2));
     }
@@ -552,12 +670,14 @@ void load_settings(reshade::api::effect_runtime *rt) {
     int prim = static_cast<int>(s.exr_primaries);
     read_int(rt, "ExrPrimaries", prim, 0, 2);
     s.exr_primaries = static_cast<ExrPrimaries>(prim);
-    read_bool(rt, "ExrIncludeDepth", s.exr_include_depth);
+    if (!read_bool(rt, "IncludeDepth", s.include_depth)) {
+        read_bool(rt, "ExrIncludeDepth", s.include_depth);
+    }
 
-    const bool has_sdr_copy_auto = rs_get_value(rt, kConfigSection, "SdrCopyAuto", s.sdr_copy_auto);
+    const bool has_sdr_copy_auto = read_bool(rt, "SdrCopyAuto", s.sdr_copy_auto);
     int sdr_fmt = static_cast<int>(s.sdr_copy_format);
-    if (rs_get_value(rt, kConfigSection, "SdrCopyFormat", sdr_fmt)) {
-        s.sdr_copy_format = static_cast<SdrCopyFormat>(std::clamp(sdr_fmt, 0, 2));
+    if (read_int(rt, "SdrCopyFormat", sdr_fmt, 0, 2)) {
+        s.sdr_copy_format = static_cast<SdrCopyFormat>(sdr_fmt);
         if (!has_sdr_copy_auto) {
             s.sdr_copy_auto = false;
         }
@@ -579,10 +699,9 @@ void load_settings(reshade::api::effect_runtime *rt) {
         s.capture_alt_mode = static_cast<CaptureAltMode>(alt_mode);
     }
 
-    char dir[1024] = {};
-    size_t dir_len = sizeof(dir);
-    if (rs_get_value(rt, kConfigSection, "OutputDir", dir, &dir_len) && dir[0] != '\0') {
-        s.output_dir_utf8 = normalize_output_dir_input(dir);
+    std::string dir_raw;
+    if (rs_get_string_buffer(rt, kConfigSection, "OutputDir", dir_raw) && !dir_raw.empty()) {
+        s.output_dir_utf8 = normalize_output_dir_input(dir_raw);
     }
 
     int mode = static_cast<int>(s.viewfinder_mode);
@@ -662,9 +781,11 @@ bool parse_reshade_key_binding(const char *buf, size_t len, ReShadeKeyBinding &o
             }
             vals[count++] = 0;
         } else {
+            errno = 0;
             char *endptr = nullptr;
             const long v = std::strtol(tok.c_str(), &endptr, 10);
-            if (endptr != tok.c_str() + tok.size() ||
+            if (errno == ERANGE ||
+                endptr != tok.c_str() + tok.size() ||
                 v < std::numeric_limits<int>::min() ||
                 v > std::numeric_limits<int>::max()) {
                 return false;
@@ -718,12 +839,11 @@ bool is_addon_listed_in_early_load_ini(const std::string &addon_filename) {
     if (!has_reshade_host() || addon_filename.empty()) {
         return false;
     }
-    char list[4096] = {};
-    size_t sz = sizeof(list);
-    if (!rs_get_value(nullptr, "ADDON", "LoadFromDllMain", list, &sz)) {
+    std::string list;
+    if (!rs_get_string_buffer(nullptr, "ADDON", "LoadFromDllMain", list)) {
         return false;
     }
-    return is_addon_listed_in_early_load_array(list, sz, addon_filename);
+    return is_addon_listed_in_early_load_array(list.data(), list.size(), addon_filename);
 }
 
 bool ensure_early_load_configured(const std::string &addon_filename, bool enable) {
@@ -731,9 +851,8 @@ bool ensure_early_load_configured(const std::string &addon_filename, bool enable
     if (!has_reshade_host() || trimmed.empty()) {
         return false;
     }
-    char list[4096] = {};
-    size_t sz = sizeof(list);
-    const bool has_existing = rs_get_value(nullptr, "ADDON", "LoadFromDllMain", list, &sz);
+    std::string list;
+    const bool has_existing = rs_get_string_buffer(nullptr, "ADDON", "LoadFromDllMain", list);
 
     const std::string target_name = path_to_utf8(utf8_to_path(trimmed).filename());
     if (target_name.empty()) {
@@ -745,9 +864,10 @@ bool ensure_early_load_configured(const std::string &addon_filename, bool enable
     std::vector<std::string> items;
     bool present = false;
     bool had_embedded_comma = false;
+    bool had_duplicate_target = false;
     bool kept_target = false;
     if (has_existing) {
-        for (const std::string &elem : split_null_delimited_array(list, sz)) {
+        for (const std::string &elem : split_null_delimited_array(list.data(), list.size())) {
             if (elem.find(',') != std::string::npos) {
                 had_embedded_comma = true;
             }
@@ -758,6 +878,9 @@ bool ensure_early_load_configured(const std::string &addon_filename, bool enable
                 const std::string tok = trim_ascii_ws(elem.substr(start, end - start));
                 if (!tok.empty()) {
                     if (early_load_token_matches(tok, target_low, target_stem)) {
+                        if (present) {
+                            had_duplicate_target = true;
+                        }
                         present = true;
                         if (enable && !kept_target) {
                             items.push_back(tok);
@@ -775,7 +898,8 @@ bool ensure_early_load_configured(const std::string &addon_filename, bool enable
         }
     }
 
-    if ((enable && present && !had_embedded_comma) || (!enable && !present && !had_embedded_comma)) {
+    if ((enable && present && !had_embedded_comma && !had_duplicate_target) ||
+        (!enable && !present && !had_embedded_comma)) {
         g_early_load_auto_configured.store(present && !had_embedded_comma, std::memory_order_release);
         return false;
     }

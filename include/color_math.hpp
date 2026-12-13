@@ -148,7 +148,8 @@ inline float3 clamp_oklab_to_rgb01(float3 lab) {
     if (lab.x >= 1.0f) return {1.0f, 1.0f, 1.0f};
     // Check only the monotone upper bound at 1 to avoid OKLab's blue-black cubic concavity notch.
     const float3 rgb = oklab_to_rgb(lab);
-    if (max3_scalar(rgb) <= 1.0f) {
+    if (std::isfinite(rgb.x) && std::isfinite(rgb.y) && std::isfinite(rgb.z) &&
+        max3_scalar(rgb) <= 1.0f) {
         return clamp3(rgb, 0.0f, 1.0f);
     }
     float lo = 0.0f;
@@ -156,7 +157,8 @@ inline float3 clamp_oklab_to_rgb01(float3 lab) {
     for (int i = 0; i < 16; ++i) {
         const float mid = 0.5f * (lo + hi);
         const float3 test_rgb = oklab_to_rgb({lab.x, lab.y * mid, lab.z * mid});
-        if (max3_scalar(test_rgb) <= 1.0f) {
+        if (std::isfinite(test_rgb.x) && std::isfinite(test_rgb.y) && std::isfinite(test_rgb.z) &&
+            max3_scalar(test_rgb) <= 1.0f) {
             lo = mid;
         } else {
             hi = mid;
@@ -474,7 +476,7 @@ inline float linearize_depth_value(
     if (!std::isfinite(raw_depth)) {
         return 0.0f;
     }
-    const float mult = std::isfinite(multiplier) ? multiplier : 1.0f;
+    const float mult = (std::isfinite(multiplier) && multiplier >= 0.0f) ? multiplier : 1.0f;
     const float far_p = (std::isfinite(far_plane) && far_plane >= 1.0f) ? far_plane : 1000.0f;
     float d = raw_depth * mult;
     if (logarithmic) {
