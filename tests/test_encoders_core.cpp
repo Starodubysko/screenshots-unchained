@@ -181,26 +181,11 @@ void run_encoders_core_tests() {
                   "JXL SDR12 sRGB metadata");
         }
 
-        opts.export_format = ExportFormat::JxlSdr16;
-        opts.output_path = tmp_dir / L"test_sdr16.jxl";
-        check(encode_and_write_capture(raw, opts, nullptr, stats, err), err.c_str());
-        const auto bytes16 = read_file_bytes(opts.output_path);
-        check(has_valid_jxl_signature(bytes16), "JXL SDR16 from HDR valid signature");
-        {
-            JxlBasicInfo info{};
-            JxlColorEncoding ce{};
-            std::vector<uint16_t> px;
-            check(decode_jxl_for_test(opts.output_path, info, ce, px), "JXL SDR16 decode");
-            check(info.xsize == 512 && info.ysize == 64 && info.bits_per_sample == 12 && info.uses_original_profile == JXL_TRUE,
-                  "JXL SDR16 normalizes to 12-bit lossless metadata");
-        }
-        check(bytes16 == bytes12, "JXL SDR16 matches JXL SDR12 encoding");
-
         const RawCaptureData raw_sdr10 = make_test_hdr10_image(512, 64, SourceColorKind::Srgb);
         opts.output_path = tmp_dir / L"test_sdr10.jxl";
         check(encode_and_write_capture(raw_sdr10, opts, nullptr, stats, err), err.c_str());
         const auto bytes10 = read_file_bytes(opts.output_path);
-        check(bytes10.size() > 16 && bytes10[0] == 0xFF && bytes10[1] == 0x0A, "JXL SDR16 from Upgraded 10-bit valid codestream");
+        check(bytes10.size() > 16 && bytes10[0] == 0xFF && bytes10[1] == 0x0A, "JXL SDR12 from Upgraded 10-bit valid codestream");
         {
             JxlBasicInfo info{};
             JxlColorEncoding ce{};
@@ -504,7 +489,7 @@ void run_encoders_core_tests() {
             half_to_float(px_fp16[1]) * kScRgbUnitNits,
             half_to_float(px_fp16[2]) * kScRgbUnitNits};
 
-        for (ToneCurve curve : {ToneCurve::Bt2390, ToneCurve::AgX}) {
+        for (ToneCurve curve : {ToneCurve::Bt2446a, ToneCurve::AgX}) {
             const float3 ref_srgb = linear_to_srgb(
                 tonemap_linear_sdr(decoded_nits, static_cast<int>(curve), 0.25f, 203.0f, 1000.0f));
             CaptureEncodeOptions opts;
@@ -516,7 +501,7 @@ void run_encoders_core_tests() {
             opts.jxl_quality = JxlQuality::Lossless;
 
             opts.export_format = ExportFormat::PngSdr16;
-            opts.output_path = tmp_dir / (curve == ToneCurve::AgX ? L"curve_agx.png" : L"curve_bt2390.png");
+            opts.output_path = tmp_dir / (curve == ToneCurve::AgX ? L"curve_agx.png" : L"curve_bt2446a.png");
             check(encode_and_write_capture(hdr_const, opts, nullptr, stats, err), err.c_str());
             {
                 uint32_t pw = 0, ph = 0;
@@ -530,11 +515,11 @@ void run_encoders_core_tests() {
                 check(std::abs(static_cast<int>(read_be16(&px[0])) - er) <= 2 &&
                       std::abs(static_cast<int>(read_be16(&px[2])) - eg) <= 2 &&
                       std::abs(static_cast<int>(read_be16(&px[4])) - eb) <= 2,
-                      "AgX/BT.2390 PngSdr16 output matches reference color math");
+                      "AgX/BT.2446A PngSdr16 output matches reference color math");
             }
 
             opts.export_format = ExportFormat::JxlSdr12;
-            opts.output_path = tmp_dir / (curve == ToneCurve::AgX ? L"curve_agx.jxl" : L"curve_bt2390.jxl");
+            opts.output_path = tmp_dir / (curve == ToneCurve::AgX ? L"curve_agx.jxl" : L"curve_bt2446a.jxl");
             check(encode_and_write_capture(hdr_const, opts, nullptr, stats, err), err.c_str());
             {
                 JxlBasicInfo info{};
@@ -548,7 +533,7 @@ void run_encoders_core_tests() {
                 check(std::abs(static_cast<int>(px[0]) - er) <= 2 &&
                       std::abs(static_cast<int>(px[1]) - eg) <= 2 &&
                       std::abs(static_cast<int>(px[2]) - eb) <= 2,
-                      "AgX/BT.2390 JxlSdr12 output matches reference color math");
+                      "AgX/BT.2446A JxlSdr12 output matches reference color math");
             }
         }
     }

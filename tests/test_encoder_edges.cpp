@@ -765,7 +765,6 @@ void run_encoder_edge_tests() {
             const JxlDimCase jxl_cases[] = {
                 {ExportFormat::JxlSdr8, 8u, false, L"_jxl8.jxl"},
                 {ExportFormat::JxlSdr12, 12u, false, L"_jxl12.jxl"},
-                {ExportFormat::JxlSdr16, 12u, false, L"_jxl16.jxl"},
                 {ExportFormat::JxlHdr, 16u, true, L"_jxlhdr.jxl"},
             };
             for (const JxlDimCase &jc : jxl_cases) {
@@ -1155,7 +1154,7 @@ void run_encoder_edge_tests() {
             const float g_out = static_cast<float>(read_be16(px.data() + 2)) / 65535.0f;
             const float b_out = static_cast<float>(read_be16(px.data() + 4)) / 65535.0f;
             const float3 expected = linear_to_srgb(
-                tonemap_linear_sdr(decoded_bt709_nits, 2, 0.0f, 203.0f, 1000.0f));
+                tonemap_linear_sdr(decoded_bt709_nits, static_cast<int>(opts.tone_curve), 0.0f, 203.0f, 1000.0f));
             check(r_out <= 2.0f / 65535.0f && g_out > b_out && b_out > r_out &&
                   std::fabs(r_out - expected.x) < 2.0f / 65535.0f &&
                   std::fabs(g_out - expected.y) < 2.0f / 65535.0f &&

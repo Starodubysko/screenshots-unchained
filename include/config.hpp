@@ -19,8 +19,7 @@ enum class ExportFormat : int {
     ExrHdr16 = 3,
     JxlSdr8 = 4,
     JxlHdr = 5,
-    JxlSdr16 = 6,
-    JxlSdr12 = 7,
+    JxlSdr12 = 6,
 };
 
 enum class SdrCopyFormat : int {
@@ -61,9 +60,9 @@ enum class ViewfinderMode : int {
 };
 
 enum class ToneCurve : int {
-    Bt2390 = 0,
-    AgX = 1,
-    Neutral = 2,
+    Neutral = 0,
+    Bt2446a = 1,
+    AgX = 2,
 };
 
 enum class SwapchainUpgradeMode : int {
@@ -205,16 +204,11 @@ inline ExportFormat resolve_effective_export_format(
     bool is_hdr_source,
     reshade::api::format back_format) {
     if (is_hdr_source) {
-        return (s.export_format == ExportFormat::JxlSdr16)
-            ? ExportFormat::JxlSdr12
-            : s.export_format;
+        return s.export_format;
     }
     ExportFormat f = is_sdr_export_format(s.sdr_export_format)
         ? s.sdr_export_format
         : ExportFormat::PngSdr16;
-    if (f == ExportFormat::JxlSdr16) {
-        f = ExportFormat::JxlSdr12;
-    }
     if (!is_high_bit_depth_format(back_format)) {
         if (f == ExportFormat::PngSdr16) {
             f = ExportFormat::PngSdr8;

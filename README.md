@@ -13,7 +13,7 @@ tone-mapped viewfinder keeps gameplay looking normal. On physical HDR monitors,
 it leaves the display signal untouched and saves HDR files with optional SDR
 copies.
 
-https://github.com/user-attachments/assets/ca2129a3-a395-4a2a-a563-5da310086236
+https://github.com/user-attachments/assets/50a114ad-a176-4486-8c19-f6ca4996d443
 
 ## The Why
 
@@ -62,7 +62,7 @@ Window** under **Advanced** to dock the UI in its own `ScrUnchained` tab.
 and HDR-aware ReShade shaders keep highlight headroom; SDR-only shaders can
 still clip or distort HDR values. Captures save the raw HDR frame plus a
 tone-mapped **SDR Copy**, defaulting to `8-bit` `PNG`, before the live
-viewfinder runs. **Curve** (**Neutral** default, **BT.2390** or **AgX**),
+viewfinder runs. **Curve** (**Neutral** default, **BT.2446A** or **AgX**),
 **Exposure** from `-4` to `+4 EV` in `1/3`-stop steps and **Reference White**
 from `80` to `400` nits, defaulting to `203`, adjust only the SDR preview
 and SDR exports without altering HDR files.

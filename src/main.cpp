@@ -16,7 +16,6 @@
 #include "depth_capture.hpp"
 #include "display_hooks.hpp"
 #include "log.hpp"
-#include "su_version.h"
 #include "swapchain_upgrade.hpp"
 #include "ui.hpp"
 #include "viewfinder.hpp"
@@ -27,9 +26,9 @@
 #include <mutex>
 #include <string>
 
-extern "C" __declspec(dllexport) const char *NAME = "Screenshots Unchained v" SU_VERSION_STR;
+extern "C" __declspec(dllexport) const char *NAME = "Screenshots Unchained";
 extern "C" __declspec(dllexport) const char *DESCRIPTION =
-    "HDR rendering even when the monitor disagrees, a live SDR viewfinder and background PNG, JXL and OpenEXR capture.";
+    "HDR and high-bit-depth capture in PNG, JXL and OpenEXR with optional depth maps, HDR rendering on SDR monitors and a live SDR viewfinder.";
 
 namespace su {
 

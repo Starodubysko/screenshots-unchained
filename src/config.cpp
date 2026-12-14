@@ -342,21 +342,14 @@ float clamp_finite_float(float val, float fallback, float lo, float hi) {
 }
 
 Settings sanitize_settings(Settings s) {
-    const int fmt = std::clamp(static_cast<int>(s.export_format), 0, 7);
+    const int fmt = std::clamp(static_cast<int>(s.export_format), 0, 6);
     s.export_format = static_cast<ExportFormat>(fmt);
-    if (s.export_format == ExportFormat::JxlSdr16) {
-        s.export_format = ExportFormat::JxlSdr12;
-    }
 
-    const int sdr_exp = std::clamp(static_cast<int>(s.sdr_export_format), 0, 7);
+    const int sdr_exp = std::clamp(static_cast<int>(s.sdr_export_format), 0, 6);
     const ExportFormat sdr_fmt_enum = static_cast<ExportFormat>(sdr_exp);
-    if (is_sdr_export_format(sdr_fmt_enum)) {
-        s.sdr_export_format = (sdr_fmt_enum == ExportFormat::JxlSdr16)
-            ? ExportFormat::JxlSdr12
-            : sdr_fmt_enum;
-    } else {
-        s.sdr_export_format = ExportFormat::PngSdr16;
-    }
+    s.sdr_export_format = is_sdr_export_format(sdr_fmt_enum)
+        ? sdr_fmt_enum
+        : ExportFormat::PngSdr16;
 
     s.exr_compression = static_cast<ExrCompression>(std::clamp(static_cast<int>(s.exr_compression), 0, 2));
     s.jxl_quality = static_cast<JxlQuality>(std::clamp(static_cast<int>(s.jxl_quality), 0, 2));
@@ -641,19 +634,13 @@ void load_settings(reshade::api::effect_runtime *rt) {
     read_int(rt, "ConfigVersion", cfg_ver, 0, 100);
 
     int fmt = static_cast<int>(s.export_format);
-    read_int(rt, "ExportFormat", fmt, 0, 7);
+    read_int(rt, "ExportFormat", fmt, 0, 6);
     s.export_format = static_cast<ExportFormat>(fmt);
-    if (s.export_format == ExportFormat::JxlSdr16) {
-        s.export_format = ExportFormat::JxlSdr12;
-    }
 
     int sdr_exp = static_cast<int>(s.sdr_export_format);
-    read_int(rt, "SdrExportFormat", sdr_exp, 0, 7);
+    read_int(rt, "SdrExportFormat", sdr_exp, 0, 6);
     if (is_sdr_export_format(static_cast<ExportFormat>(sdr_exp))) {
         s.sdr_export_format = static_cast<ExportFormat>(sdr_exp);
-        if (s.sdr_export_format == ExportFormat::JxlSdr16) {
-            s.sdr_export_format = ExportFormat::JxlSdr12;
-        }
     }
 
     int comp = static_cast<int>(s.exr_compression);
@@ -661,18 +648,13 @@ void load_settings(reshade::api::effect_runtime *rt) {
     s.exr_compression = static_cast<ExrCompression>(comp);
 
     int jxl_q = static_cast<int>(s.jxl_quality);
-    read_int(rt, "JxlQuality", jxl_q, 0, 3);
-    if (jxl_q > 2) {
-        jxl_q = 2;
-    }
+    read_int(rt, "JxlQuality", jxl_q, 0, 2);
     s.jxl_quality = static_cast<JxlQuality>(jxl_q);
 
     int prim = static_cast<int>(s.exr_primaries);
     read_int(rt, "ExrPrimaries", prim, 0, 2);
     s.exr_primaries = static_cast<ExrPrimaries>(prim);
-    if (!read_bool(rt, "IncludeDepth", s.include_depth)) {
-        read_bool(rt, "ExrIncludeDepth", s.include_depth);
-    }
+    read_bool(rt, "IncludeDepth", s.include_depth);
 
     const bool has_sdr_copy_auto = read_bool(rt, "SdrCopyAuto", s.sdr_copy_auto);
     int sdr_fmt = static_cast<int>(s.sdr_copy_format);

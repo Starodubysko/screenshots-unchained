@@ -45,7 +45,7 @@
   <rect x="570" y="142" width="196" height="66" rx="8" fill="#f0f6ff" stroke="#0969da" stroke-width="1.4"/>
   <rect x="570" y="152" width="3.5" height="46" rx="1.75" fill="#0969da"/>
   <text x="668" y="163" text-anchor="middle" class="node-title">GPU SDR Viewfinder</text>
-  <text x="668" y="179" text-anchor="middle" class="node-sub">Neutral · BT.2390 · AgX</text>
+  <text x="668" y="179" text-anchor="middle" class="node-sub">Neutral · BT.2446A · AgX</text>
   <text x="668" y="195" text-anchor="middle" class="tag-blue">Inspection Overlays + ImGui</text>
   <line x1="766" y1="175" x2="784" y2="175" stroke="#0969da" stroke-width="1.7" marker-end="url(#arr-b)"/>
   <rect x="786" y="142" width="106" height="66" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1.4"/>

@@ -1,10 +1,6 @@
 #include <winver.h>
 #include "su_version.h"
 
-#define SU_RC_STR2(x) #x
-#define SU_RC_STR(x) SU_RC_STR2(x)
-#define SU_FILE_VERSION_STR SU_RC_STR(SU_VERSION_MAJOR) "." SU_RC_STR(SU_VERSION_MINOR) "." SU_RC_STR(SU_VERSION_PATCH) ".0"
-
 BLUENOISE_RGBA RCDATA "../shaders/bluenoise_512x256.rgba"
 
 VS_VERSION_INFO VERSIONINFO
@@ -21,7 +17,7 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "FileDescription",  "Screenshots Unchained ReShade Add-on"
-            VALUE "FileVersion",      SU_FILE_VERSION_STR
+            VALUE "FileVersion",      SU_VERSION_STR
             VALUE "InternalName",     "screenshots_unchained"
             VALUE "LegalCopyright",   "Copyright (c) 2026 Starodubysko (MIT License)"
             VALUE "OriginalFilename", "screenshots_unchained.addon64"

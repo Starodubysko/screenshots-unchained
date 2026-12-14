@@ -317,70 +317,64 @@ inline float half_to_float(uint16_t h) {
     return out;
 }
 
-struct Bt2390Context {
+inline constexpr float kBt2446aLogRhoSdr = 1.73993229f;
+inline constexpr float kBt2446aInvRhoSdrMinus1 = 0.21290377f;
+
+struct Bt2446aContext {
     float gain = 1.0f;
-    float dst_peak = kDiffuseWhiteNits;
-    float inv_dst_peak = 1.0f / kDiffuseWhiteNits;
-    float src_e = 1.0f;
-    float inv_src_e = 1.0f;
-    float target = 1.0f;
-    float ks = 0.0f;
-    float ks_nits = 0.0f;
-    float one_minus_ks = 1.0f;
-    float inv_one_minus_ks = 1.0f;
+    float inv_l_hdr = 1.0f / 1000.0f;
+    float rho_hdr_minus_1 = 1.0f;
+    float inv_log_rho_hdr = 1.0f;
 };
 
-inline Bt2390Context make_bt2390_context(
+inline Bt2446aContext make_bt2446a_context(
     float paper_white_nits,
     float reported_peak_nits,
     float exposure_ev) {
-    Bt2390Context ctx;
+    Bt2446aContext ctx;
     const float pw = std::max(sanitize_finite(paper_white_nits), 1.0f);
     const float pw_scale = kDiffuseWhiteNits / pw;
     const float ev = std::isfinite(exposure_ev) ? exposure_ev : 0.0f;
     ctx.gain = std::exp2(ev) * pw_scale;
-    ctx.dst_peak = kDiffuseWhiteNits;
-    ctx.inv_dst_peak = 1.0f / ctx.dst_peak;
     const float rep_peak = std::max(sanitize_finite(reported_peak_nits), 1.0f);
-    const float src_peak = std::max(rep_peak * pw_scale, ctx.dst_peak);
-    ctx.src_e = nits_to_pq(src_peak);
-    ctx.inv_src_e = (ctx.src_e > 1e-6f) ? (1.0f / ctx.src_e) : 0.0f;
-    ctx.target = std::min(nits_to_pq(ctx.dst_peak) * ctx.inv_src_e, 1.0f);
-    ctx.ks = std::max(1.5f * ctx.target - 0.5f, 0.0f);
-    ctx.ks_nits = (ctx.src_e > 1e-6f) ? pq_to_nits(ctx.ks * ctx.src_e) : 0.0f;
-    ctx.one_minus_ks = 1.0f - ctx.ks;
-    ctx.inv_one_minus_ks = (ctx.one_minus_ks > 1e-6f) ? (1.0f / ctx.one_minus_ks) : 0.0f;
+    const float l_hdr = std::max(rep_peak * pw_scale, kDiffuseWhiteNits);
+    ctx.inv_l_hdr = 1.0f / l_hdr;
+    const float rho_hdr = 1.0f + 32.0f * std::pow(l_hdr / kPqPeakNits, 1.0f / 2.4f);
+    ctx.rho_hdr_minus_1 = rho_hdr - 1.0f;
+    ctx.inv_log_rho_hdr = 1.0f / std::log(rho_hdr);
     return ctx;
 }
 
-inline float bt2390_scalar_fast(float nits, const Bt2390Context &ctx) {
-    if (!std::isfinite(nits) || nits <= 0.0f || ctx.src_e <= 1e-6f) return 0.0f;
-    if (nits <= ctx.ks_nits) return nits;
-    float e = std::min(nits_to_pq(nits) * ctx.inv_src_e, 1.0f);
-    if (e > ctx.ks && ctx.inv_one_minus_ks > 0.0f) {
-        const float t = (e - ctx.ks) * ctx.inv_one_minus_ks;
-        const float t2 = t * t;
-        const float t3 = t2 * t;
-        e = (2.0f * t3 - 3.0f * t2 + 1.0f) * ctx.ks +
-            (t3 - 2.0f * t2 + t) * ctx.one_minus_ks +
-            (-2.0f * t3 + 3.0f * t2) * ctx.target;
+inline float bt2446a_scalar_fast(float nits, const Bt2446aContext &ctx) {
+    if (!std::isfinite(nits) || nits <= 0.0f) return 0.0f;
+    const float y = std::min(nits * ctx.inv_l_hdr, 1.0f);
+    const float yp = std::pow(y, 1.0f / 2.4f);
+    const float yp_c = std::log(1.0f + ctx.rho_hdr_minus_1 * yp) * ctx.inv_log_rho_hdr;
+    float yc = 0.0f;
+    if (yp_c <= 0.7399f) {
+        yc = 1.0770f * yp_c;
+    } else if (yp_c < 0.9909f) {
+        yc = (-1.1510f * yp_c + 2.7811f) * yp_c - 0.6302f;
+    } else {
+        yc = 0.5000f * yp_c + 0.5000f;
     }
-    return pq_to_nits(e * ctx.src_e);
+    const float ysdr_p = clamp01((std::exp(yc * kBt2446aLogRhoSdr) - 1.0f) * kBt2446aInvRhoSdrMinus1);
+    return std::pow(ysdr_p, 2.4f);
 }
 
-inline float bt2390_scalar(float nits, float src_peak_nits) {
-    const Bt2390Context ctx = make_bt2390_context(kDiffuseWhiteNits, src_peak_nits, 0.0f);
-    return bt2390_scalar_fast(nits, ctx);
+inline float bt2446a_scalar(float nits, float src_peak_nits) {
+    const Bt2446aContext ctx = make_bt2446a_context(kDiffuseWhiteNits, src_peak_nits, 0.0f);
+    return bt2446a_scalar_fast(nits, ctx);
 }
 
-inline float3 tonemap_bt2390_fast(float3 rgb_nits, const Bt2390Context &ctx) {
+inline float3 tonemap_bt2446a_fast(float3 rgb_nits, const Bt2446aContext &ctx) {
     const float3 exposed = soft_clip_bt709_gamut(rgb_nits) * ctx.gain;
     const float luma = luma_bt709(exposed);
     if (!std::isfinite(luma) || luma <= 1e-6f) {
         return {};
     }
-    const float luma_tm = bt2390_scalar_fast(luma, ctx);
-    const float3 scaled = exposed * ((luma_tm / luma) * ctx.inv_dst_peak);
+    const float luma_tm = bt2446a_scalar_fast(luma, ctx);
+    const float3 scaled = exposed * (luma_tm / luma);
     if (std::isfinite(scaled.x) && std::isfinite(scaled.y) && std::isfinite(scaled.z) &&
         max3_scalar(scaled) <= 1.0f) {
         return clamp3(scaled, 0.0f, 1.0f);
@@ -390,26 +384,34 @@ inline float3 tonemap_bt2390_fast(float3 rgb_nits, const Bt2390Context &ctx) {
     return clamp_oklab_to_rgb01(lab);
 }
 
-inline float3 tonemap_bt2390(float3 rgb_nits, float paper_white_nits, float reported_peak_nits, float exposure_ev) {
-    return tonemap_bt2390_fast(rgb_nits, make_bt2390_context(paper_white_nits, reported_peak_nits, exposure_ev));
+inline float3 tonemap_bt2446a(float3 rgb_nits, float paper_white_nits, float reported_peak_nits, float exposure_ev) {
+    return tonemap_bt2446a_fast(rgb_nits, make_bt2446a_context(paper_white_nits, reported_peak_nits, exposure_ev));
 }
 
-inline float3 agx_contrast_approx(float3 x) {
-    const float3 x2 = {x.x * x.x, x.y * x.y, x.z * x.z};
-    const float3 x4 = {x2.x * x2.x, x2.y * x2.y, x2.z * x2.z};
-    const auto eval = [](float x1, float x2v, float x4v) {
-        const float x3v = x2v * x1;
-        const float x5v = x4v * x1;
-        const float x6v = x4v * x2v;
-        return 15.5f * x6v - 40.14f * x5v + 31.96f * x4v - 6.868f * x3v + 0.4298f * x2v + 0.1191f * x1 - 0.00232f;
-    };
-    return {eval(x.x, x2.x, x4.x), eval(x.y, x2.y, x4.y), eval(x.z, x2.z, x4.z)};
+struct NeutralShoulderParams {
+    float peak;
+    float inv_peak_sq;
+};
+
+inline NeutralShoulderParams make_neutral_shoulder_params(float paper_white_nits, float reported_peak_nits) {
+    const float pw = std::max(sanitize_finite(paper_white_nits), 1.0f);
+    const float rep_peak = std::max(sanitize_finite(reported_peak_nits), 1.0f);
+    const float p = std::max(rep_peak / pw, 1.25f);
+    return {p, 1.0f / (p * p)};
 }
 
-inline float3 tonemap_agx(float3 rgb_nits, float paper_white_nits, float exposure_ev) {
+inline float neutral_shoulder_scalar(float x, const NeutralShoulderParams &sp) {
+    if (!std::isfinite(x) || x <= 0.0f) {
+        return 0.0f;
+    }
+    const float c = std::min(x, sp.peak);
+    return std::min(1.0f, (c * (1.0f + c * sp.inv_peak_sq)) / (1.0f + c));
+}
+
+inline float3 tonemap_agx(float3 rgb_nits, float paper_white_nits, float reported_peak_nits, float exposure_ev) {
     const float pw = std::max(sanitize_finite(paper_white_nits), 1.0f);
     const float gain = std::exp2(std::isfinite(exposure_ev) ? exposure_ev : 0.0f) / pw;
-    float3 c = soft_clip_bt709_gamut(rgb_nits) * gain;
+    const float3 c = soft_clip_bt709_gamut(rgb_nits) * gain;
     if (!std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z)) {
         return {};
     }
@@ -419,23 +421,25 @@ inline float3 tonemap_agx(float3 rgb_nits, float paper_white_nits, float exposur
         0.04232824f * c.x + 0.87846864f * c.y + 0.07916613f * c.z,
         0.04237565f * c.x + 0.07843360f * c.y + 0.87914297f * c.z,
     };
-    constexpr float min_ev = -12.47393f;
-    constexpr float max_ev = 4.02607f;
-    constexpr float inv_range = 1.0f / (max_ev - min_ev);
-    const auto encode_log = [](float x) {
-        if (!std::isfinite(x)) return 0.0f;
-        return std::clamp((std::log2(std::max(x, 1e-10f)) - min_ev) * inv_range, 0.0f, 1.0f);
+    const NeutralShoulderParams sp = make_neutral_shoulder_params(pw, reported_peak_nits);
+    v = {
+        neutral_shoulder_scalar(std::max(v.x, 0.0f), sp),
+        neutral_shoulder_scalar(std::max(v.y, 0.0f), sp),
+        neutral_shoulder_scalar(std::max(v.z, 0.0f), sp),
     };
-    v = {encode_log(v.x), encode_log(v.y), encode_log(v.z)};
-    v = agx_contrast_approx(v);
     // AgX outset
-    float3 out = {
+    const float3 out = {
         1.19687900f * v.x - 0.09802088f * v.y - 0.09902974f * v.z,
         -0.05289685f * v.x + 1.15190313f * v.y - 0.09896118f * v.z,
         -0.05297163f * v.x - 0.09804345f * v.y + 1.15107367f * v.z,
     };
-    out = clamp3(out, 0.0f, 1.0f);
-    return srgb_to_linear(out);
+    if (std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z) &&
+        max3_scalar(out) <= 1.0f) {
+        return clamp3(out, 0.0f, 1.0f);
+    }
+    float3 lab = rgb_to_oklab(out);
+    lab.x = std::min(lab.x, 1.0f);
+    return clamp_oklab_to_rgb01(lab);
 }
 
 inline float3 tonemap_neutral(float3 rgb_nits, float paper_white_nits, float reported_peak_nits, float exposure_ev) {
@@ -446,18 +450,8 @@ inline float3 tonemap_neutral(float3 rgb_nits, float paper_white_nits, float rep
     if (!std::isfinite(luma) || luma <= 1e-6f) {
         return {};
     }
-    constexpr float knee = 0.55f;
-    float3 scaled = c;
-    if (luma > knee) {
-        const float rep_peak = std::max(sanitize_finite(reported_peak_nits), 1.0f);
-        const float P = std::max(rep_peak / pw, 1.25f);
-        const float d = 1.0f - knee;
-        const float T = std::max(P - knee, d + 1e-4f);
-        const float t = std::min(luma - knee, T);
-        const float alpha = d / (T * T);
-        const float new_luma = std::min(1.0f, knee + d * (t * (1.0f + alpha * t)) / (t + d));
-        scaled = c * (new_luma / luma);
-    }
+    const NeutralShoulderParams sp = make_neutral_shoulder_params(pw, reported_peak_nits);
+    const float3 scaled = c * (neutral_shoulder_scalar(luma, sp) / luma);
     if (std::isfinite(scaled.x) && std::isfinite(scaled.y) && std::isfinite(scaled.z) &&
         max3_scalar(scaled) <= 1.0f) {
         return clamp3(scaled, 0.0f, 1.0f);
@@ -502,8 +496,8 @@ inline float3 tonemap_linear_sdr(
     float paper_white_nits,
     float reported_peak_nits) {
     switch (curve_index) {
-    case 0: return tonemap_bt2390(rgb_nits, paper_white_nits, reported_peak_nits, exposure_ev);
-    case 1: return tonemap_agx(rgb_nits, paper_white_nits, exposure_ev);
+    case 1: return tonemap_bt2446a(rgb_nits, paper_white_nits, reported_peak_nits, exposure_ev);
+    case 2: return tonemap_agx(rgb_nits, paper_white_nits, reported_peak_nits, exposure_ev);
     default: return tonemap_neutral(rgb_nits, paper_white_nits, reported_peak_nits, exposure_ev);
     }
 }

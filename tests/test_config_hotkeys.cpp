@@ -249,23 +249,13 @@ void run_config_hotkey_tests() {
 
     Settings s;
     s.export_format = ExportFormat::JxlHdr;
-    s.sdr_export_format = ExportFormat::JxlSdr16;
+    s.sdr_export_format = ExportFormat::JxlSdr12;
 
     check(resolve_effective_export_format(s, true, reshade::api::format::r10g10b10a2_unorm) == ExportFormat::JxlHdr,
           "HDR source keeps JxlHdr");
-    s.export_format = ExportFormat::JxlSdr16;
-    check(resolve_effective_export_format(s, true, reshade::api::format::r10g10b10a2_unorm) == ExportFormat::JxlSdr12,
-          "HDR source normalizes JxlSdr16 to JxlSdr12");
-    s.export_format = ExportFormat::JxlHdr;
 
     check(resolve_effective_export_format(s, false, reshade::api::format::r10g10b10a2_unorm) == ExportFormat::JxlSdr12,
-          "10-bit SDR normalizes JxlSdr16 to JxlSdr12");
-    check(resolve_effective_export_format(s, false, reshade::api::format::r16g16b16a16_float) == ExportFormat::JxlSdr12,
-          "FP16 SDR normalizes JxlSdr16 to JxlSdr12");
-
-    check(resolve_effective_export_format(s, false, reshade::api::format::r8g8b8a8_unorm) == ExportFormat::JxlSdr8,
-          "8-bit SDR steps JxlSdr16 down to JxlSdr8");
-    s.sdr_export_format = ExportFormat::JxlSdr12;
+          "10-bit SDR keeps JxlSdr12");
     check(resolve_effective_export_format(s, false, reshade::api::format::r16g16b16a16_float) == ExportFormat::JxlSdr12,
           "FP16 SDR keeps JxlSdr12");
     check(resolve_effective_export_format(s, false, reshade::api::format::r8g8b8a8_unorm) == ExportFormat::JxlSdr8,

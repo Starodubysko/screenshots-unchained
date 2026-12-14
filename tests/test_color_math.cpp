@@ -98,11 +98,11 @@ void run_color_math_tests() {
         check(within_err, "round_depth_fp24 relative error <= 2^-16");
     }
 
-    const Bt2390Context bt_ctx = make_bt2390_context(203.0f, 1000.0f, 0.0f);
+    const Bt2446aContext bt_ctx = make_bt2446a_context(203.0f, 1000.0f, 0.0f);
     for (float n : {0.0f, 18.0f, 100.0f, 203.0f, 500.0f, 1000.0f, 2000.0f}) {
-        const float slow = bt2390_scalar(n, 1000.0f);
-        const float fast = bt2390_scalar_fast(n, bt_ctx);
-        check(std::fabs(slow - fast) < 1e-4f, "bt2390_scalar_fast matches bt2390_scalar");
+        const float slow = bt2446a_scalar(n, 1000.0f);
+        const float fast = bt2446a_scalar_fast(n, bt_ctx);
+        check(std::fabs(slow - fast) < 1e-4f, "bt2446a_scalar_fast matches bt2446a_scalar");
     }
 
     for (int curve = 0; curve <= 2; ++curve) {
@@ -114,30 +114,49 @@ void run_color_math_tests() {
         const float wht_srgb = linear_to_srgb_scalar(wht.x);
         check(std::fabs(blk.x) < 1e-4f, "Curve black <= ~0");
         check(mid.x > blk.x && wht.x > mid.x && hi.x >= wht.x, "Curve monotonic");
-        check(wht_srgb >= 0.75f && wht_srgb <= 0.95f, "203 nits diffuse white well exposed");
+        check(wht_srgb >= 0.65f && wht_srgb <= 0.90f, "203 nits diffuse white well exposed");
         check(hi.x <= 1.0f + 1e-5f, "4000 nits <= 1.0");
     }
 
-    const float3 neu_mid = tonemap_linear_sdr({36.54f, 36.54f, 36.54f}, 2, 0.0f, 203.0f, 1000.0f);
-    const float3 bt_mid  = tonemap_linear_sdr({36.54f, 36.54f, 36.54f}, 0, 0.0f, 203.0f, 1000.0f);
-    check(std::fabs(neu_mid.x - 0.18f) < 1e-4f, "Neutral preserves 18% gray");
-    check(std::fabs(bt_mid.x - 0.18f) < 1e-4f, "BT.2390 preserves 18% gray");
+    const float3 neu_1 = tonemap_linear_sdr({1.0f, 1.0f, 1.0f}, 0, 0.0f, 203.0f, 1000.0f);
+    check(std::fabs(neu_1.x - (1.0f / 203.0f)) <= (0.02f / 203.0f),
+          "Neutral keeps deep shadow slope within 2% of 1:1");
+    const float3 neu_mid = tonemap_linear_sdr({36.54f, 36.54f, 36.54f}, 0, 0.0f, 203.0f, 1000.0f);
+    const float3 bt_mid  = tonemap_linear_sdr({36.54f, 36.54f, 36.54f}, 1, 0.0f, 203.0f, 1000.0f);
+    check(neu_mid.x > 0.14f && neu_mid.x < 0.17f, "Neutral maps 18% gray near Extended Reinhard (~0.154)");
+    check(bt_mid.x > 0.08f && bt_mid.x < neu_mid.x, "BT.2446A deepens diffuse midtones below Neutral for HDR punch");
+    const float3 neu_400 = tonemap_linear_sdr({400.0f, 400.0f, 400.0f}, 0, 0.0f, 203.0f, 1000.0f);
+    const float3 bt_400  = tonemap_linear_sdr({400.0f, 400.0f, 400.0f}, 1, 0.0f, 203.0f, 1000.0f);
+    check(linear_to_srgb_scalar(neu_400.x) < 0.88f && linear_to_srgb_scalar(bt_400.x) < 0.84f,
+          "Neutral and BT.2446A retain highlight separation at 400 nits");
 
     {
-        const float3 agx_blk = tonemap_agx({0.0f, 0.0f, 0.0f}, 203.0f, 0.0f);
+        const float3 agx_blk = tonemap_agx({0.0f, 0.0f, 0.0f}, 203.0f, 1000.0f, 0.0f);
         check(agx_blk.x == 0.0f && agx_blk.y == 0.0f && agx_blk.z == 0.0f,
               "AgX maps pure black 0.0 to exact 0.0");
 
-        const float3 agx_005 = tonemap_agx({0.005f * 203.0f, 0.005f * 203.0f, 0.005f * 203.0f}, 203.0f, 0.0f);
-        const float3 agx_010 = tonemap_agx({0.01f * 203.0f, 0.01f * 203.0f, 0.01f * 203.0f}, 203.0f, 0.0f);
+        const float3 agx_005 = tonemap_agx({0.005f * 203.0f, 0.005f * 203.0f, 0.005f * 203.0f}, 203.0f, 1000.0f, 0.0f);
+        const float3 agx_010 = tonemap_agx({0.01f * 203.0f, 0.01f * 203.0f, 0.01f * 203.0f}, 203.0f, 1000.0f, 0.0f);
         const float srgb_005 = linear_to_srgb_scalar(agx_005.x);
         const float srgb_010 = linear_to_srgb_scalar(agx_010.x);
         check(srgb_005 >= 0.05f, "AgX 0.005 linear preserves shadow detail (sRGB >= 0.05)");
         check(srgb_010 >= 0.09f && srgb_010 > srgb_005, "AgX 0.01 linear preserves shadow detail (sRGB >= 0.09)");
 
-        const float3 sat_1x  = tonemap_agx({203.0f, 10.0f, 10.0f}, 203.0f, 0.0f);
-        const float3 sat_4x  = tonemap_agx({812.0f, 40.0f, 40.0f}, 203.0f, 0.0f);
-        const float3 sat_16x = tonemap_agx({3248.0f, 160.0f, 160.0f}, 203.0f, 0.0f);
+        const float3 agx_mid = tonemap_agx({36.54f, 36.54f, 36.54f}, 203.0f, 1000.0f, 0.0f);
+        check(std::fabs(agx_mid.x - neu_mid.x) < 1e-4f, "AgX 18% gray matches Neutral");
+
+        const float3 agx_shadow_chr = tonemap_agx({0.05f * 203.0f, 0.02f * 203.0f, 0.01f * 203.0f}, 203.0f, 1000.0f, 0.0f);
+        check(std::fabs(agx_shadow_chr.x - 0.05f) < 0.005f &&
+              std::fabs(agx_shadow_chr.y - 0.02f) < 0.005f &&
+              std::fabs(agx_shadow_chr.z - 0.01f) < 0.005f,
+              "AgX keeps dark chromatic midtones close to input without tint");
+
+        const float3 agx_1000 = tonemap_agx({1000.0f, 1000.0f, 1000.0f}, 203.0f, 1000.0f, 0.0f);
+        check(agx_1000.x > 0.999f, "AgX reaches peak at 1000 nits");
+
+        const float3 sat_1x  = tonemap_agx({203.0f, 10.0f, 10.0f}, 203.0f, 1000.0f, 0.0f);
+        const float3 sat_4x  = tonemap_agx({812.0f, 40.0f, 40.0f}, 203.0f, 1000.0f, 0.0f);
+        const float3 sat_16x = tonemap_agx({3248.0f, 160.0f, 160.0f}, 203.0f, 1000.0f, 0.0f);
         check(min3_scalar(sat_1x) >= 0.0f && max3_scalar(sat_1x) <= 1.0f &&
               min3_scalar(sat_4x) >= 0.0f && max3_scalar(sat_4x) <= 1.0f &&
               min3_scalar(sat_16x) >= 0.0f && max3_scalar(sat_16x) <= 1.0f,
@@ -149,14 +168,23 @@ void run_color_math_tests() {
         const float r16 = sat_16x.y / std::max(sat_16x.x, 1e-6f);
         check(r1 < r4 && r4 < r16 && r16 > 0.35f,
               "AgX highlights above white desaturate smoothly toward neutral");
+
+        float3 agx_prev = tonemap_agx({0.01f * 203.0f, 0.0f, 0.0f}, 203.0f, 1000.0f, 0.0f);
+        for (int step = 2; step <= 500; ++step) {
+            const float r_nits = (static_cast<float>(step) * 0.01f) * 203.0f;
+            const float3 cur = tonemap_agx({r_nits, 0.0f, 0.0f}, 203.0f, 1000.0f, 0.0f);
+            const float jump = std::max({std::fabs(cur.x - agx_prev.x), std::fabs(cur.y - agx_prev.y), std::fabs(cur.z - agx_prev.z)});
+            check(jump < 0.02f, "AgX pure red sweep stays continuous across knee and gamut boundary");
+            agx_prev = cur;
+        }
     }
 
-    const float3 neu_750  = tonemap_linear_sdr({750.0f, 750.0f, 750.0f}, 2, 0.0f, 203.0f, 1000.0f);
-    const float3 neu_1000 = tonemap_linear_sdr({1000.0f, 1000.0f, 1000.0f}, 2, 0.0f, 203.0f, 1000.0f);
+    const float3 neu_750  = tonemap_linear_sdr({750.0f, 750.0f, 750.0f}, 0, 0.0f, 203.0f, 1000.0f);
+    const float3 neu_1000 = tonemap_linear_sdr({1000.0f, 1000.0f, 1000.0f}, 0, 0.0f, 203.0f, 1000.0f);
     check(neu_750.x < 0.99f, "Neutral keeps 750 nits below clipping (< 0.99 linear)");
     check(neu_1000.x > 0.999f, "Neutral reaches peak at 1000 nits");
 
-    const float3 neu_col = tonemap_linear_sdr({600.0f, 300.0f, 100.0f}, 2, 0.0f, 203.0f, 1000.0f);
+    const float3 neu_col = tonemap_linear_sdr({600.0f, 300.0f, 100.0f}, 0, 0.0f, 203.0f, 1000.0f);
     check(neu_col.x > neu_col.y && neu_col.y > neu_col.z && luma_bt709(neu_col) < 0.95f,
           "Neutral preserves colored highlight hue ordering without luminance clip");
 
@@ -212,14 +240,14 @@ void run_color_math_tests() {
     };
     for (const float3 &hdr : hue_samples) {
         const float orig_h = oklab_hue_deg({hdr.x / 203.0f, hdr.y / 203.0f, hdr.z / 203.0f});
-        for (int curve : {0, 2}) {
+        for (int curve : {0, 1}) {
             const float3 out_rgb = tonemap_linear_sdr(hdr, curve, 0.0f, 203.0f, 1000.0f);
             check(min3_scalar(out_rgb) >= -1e-5f && max3_scalar(out_rgb) <= 1.00001f,
                   "Curve output stays within [0, 1] sRGB gamut");
             const float out_h = oklab_hue_deg(out_rgb);
             float dh = std::fabs(out_h - orig_h);
             if (dh > 180.0f) dh = 360.0f - dh;
-            check(dh < 0.5f, "Neutral/BT.2390 preserve OKLab perceptual hue");
+            check(dh < 0.5f, "Neutral/BT.2446A preserve OKLab perceptual hue");
         }
     }
 
@@ -256,17 +284,17 @@ void run_color_math_tests() {
             const float3 cur = tonemap_neutral({0.0f, 0.0f, b_nits}, 203.0f, 1000.0f, 0.0f);
             check(min3_scalar(cur) >= 0.0f && max3_scalar(cur) <= 1.0f, "Neutral blue sweep in [0, 1]");
             const float jump = std::max({std::fabs(cur.x - prev.x), std::fabs(cur.y - prev.y), std::fabs(cur.z - prev.z)});
-            check(jump < 0.015f, "Neutral pure blue continuous across 0.55 knee");
+            check(jump < 0.015f, "Neutral pure blue continuous");
             prev = cur;
         }
     }
     {
-        float3 prev = tonemap_bt2390({0.0f, 0.0f, 190.0f}, 203.0f, 1000.0f, 0.0f);
+        float3 prev = tonemap_bt2446a({0.0f, 0.0f, 190.0f}, 203.0f, 1000.0f, 0.0f);
         for (int b_i = 191; b_i <= 260; ++b_i) {
-            const float3 cur = tonemap_bt2390({0.0f, 0.0f, static_cast<float>(b_i)}, 203.0f, 1000.0f, 0.0f);
-            check(min3_scalar(cur) >= 0.0f && max3_scalar(cur) <= 1.0f, "BT.2390 blue sweep in [0, 1]");
+            const float3 cur = tonemap_bt2446a({0.0f, 0.0f, static_cast<float>(b_i)}, 203.0f, 1000.0f, 0.0f);
+            check(min3_scalar(cur) >= 0.0f && max3_scalar(cur) <= 1.0f, "BT.2446A blue sweep in [0, 1]");
             const float jump = std::max({std::fabs(cur.x - prev.x), std::fabs(cur.y - prev.y), std::fabs(cur.z - prev.z)});
-            check(jump < 0.02f, "BT.2390 pure blue continuous across 203 nits");
+            check(jump < 0.02f, "BT.2446A pure blue continuous across 203 nits");
             prev = cur;
         }
     }
@@ -281,7 +309,7 @@ void run_color_math_tests() {
             {{81.2f, 243.6f, 710.5f}, {710.5f, 304.5f, 40.6f}},
         };
         for (const BlendPair &p : pairs) {
-            for (int curve : {0, 2}) {
+            for (int curve : {0, 1}) {
                 const float3 out_a = tonemap_linear_sdr(p.a, curve, 0.0f, 203.0f, 1000.0f);
                 const float3 out_b = tonemap_linear_sdr(p.b, curve, 0.0f, 203.0f, 1000.0f);
                 const float max_end_y = std::max(luma_bt709(out_a), luma_bt709(out_b));
@@ -301,22 +329,22 @@ void run_color_math_tests() {
     }
 
     {
-        const float3 ref = tonemap_bt2390({203.0f, 203.0f, 203.0f}, 203.0f, 1000.0f, 0.0f);
-        const float3 pw100_w = tonemap_bt2390({100.0f, 100.0f, 100.0f}, 100.0f, 1000.0f, 0.0f);
-        const float3 pw300_w = tonemap_bt2390({300.0f, 300.0f, 300.0f}, 300.0f, 1000.0f, 0.0f);
-        const float3 pw100_mid = tonemap_bt2390({18.0f, 18.0f, 18.0f}, 100.0f, 1000.0f, 0.0f);
-        const float3 pw300_mid = tonemap_bt2390({54.0f, 54.0f, 54.0f}, 300.0f, 1000.0f, 0.0f);
-        const float3 pw100_250 = tonemap_bt2390({250.0f, 250.0f, 250.0f}, 100.0f, 1000.0f, 0.0f);
-        const float3 pw100_500 = tonemap_bt2390({500.0f, 500.0f, 500.0f}, 100.0f, 1000.0f, 0.0f);
-        const float3 pw100_peak = tonemap_bt2390({1000.0f, 1000.0f, 1000.0f}, 100.0f, 1000.0f, 0.0f);
-        const float3 pw300_peak = tonemap_bt2390({1000.0f, 1000.0f, 1000.0f}, 300.0f, 1000.0f, 0.0f);
-        check(std::fabs(pw100_mid.x - 0.18f) < 1e-3f && std::fabs(pw300_mid.x - 0.18f) < 1e-3f,
-              "BT.2390 preserves 18% gray across paper_white_nits");
-        check(pw100_w.x > 0.55f && pw100_w.x < ref.x && ref.x < pw300_w.x && pw300_w.x <= 0.99f,
-              "BT.2390 diffuse white monotonic in headroom across paper_white_nits");
-        check(pw100_250.x < 0.97f && pw100_250.x < pw100_500.x && pw100_500.x < pw100_peak.x &&
+        const float3 ref = tonemap_bt2446a({203.0f, 203.0f, 203.0f}, 203.0f, 1000.0f, 0.0f);
+        const float3 pw100_w = tonemap_bt2446a({100.0f, 100.0f, 100.0f}, 100.0f, 1000.0f, 0.0f);
+        const float3 pw300_w = tonemap_bt2446a({300.0f, 300.0f, 300.0f}, 300.0f, 1000.0f, 0.0f);
+        const float3 pw100_mid = tonemap_bt2446a({18.0f, 18.0f, 18.0f}, 100.0f, 1000.0f, 0.0f);
+        const float3 pw300_mid = tonemap_bt2446a({54.0f, 54.0f, 54.0f}, 300.0f, 1000.0f, 0.0f);
+        const float3 pw100_250 = tonemap_bt2446a({250.0f, 250.0f, 250.0f}, 100.0f, 1000.0f, 0.0f);
+        const float3 pw100_500 = tonemap_bt2446a({500.0f, 500.0f, 500.0f}, 100.0f, 1000.0f, 0.0f);
+        const float3 pw100_peak = tonemap_bt2446a({1000.0f, 1000.0f, 1000.0f}, 100.0f, 1000.0f, 0.0f);
+        const float3 pw300_peak = tonemap_bt2446a({1000.0f, 1000.0f, 1000.0f}, 300.0f, 1000.0f, 0.0f);
+        check(pw100_mid.x > 0.04f && pw100_mid.x < pw300_mid.x && pw300_mid.x < 0.18f,
+              "BT.2446A scales midtones cleanly with peak-to-white headroom");
+        check(pw100_w.x > 0.20f && pw100_w.x < ref.x && ref.x < pw300_w.x && pw300_w.x <= 0.70f,
+              "BT.2446A diffuse white monotonic in headroom across paper_white_nits");
+        check(pw100_250.x < 0.65f && pw100_250.x < pw100_500.x && pw100_500.x < pw100_peak.x &&
               pw100_peak.x >= 0.995f && pw300_peak.x >= 0.995f,
-              "BT.2390 maps 1000-nit peak smoothly to ceiling without clipping or under-shoot");
+              "BT.2446A maps 1000-nit peak smoothly to ceiling without clipping or under-shoot");
     }
 
     {
@@ -389,12 +417,12 @@ void run_color_math_tests() {
         const float3 n50_0 = tonemap_neutral({50.0f, 50.0f, 50.0f}, 203.0f, 1000.0f, 0.0f);
         check(std::fabs(n25_p1.x - n50_0.x) < 1e-5f, "Neutral +1 EV doubles linear exposure");
 
-        const float3 b25_p1 = tonemap_bt2390({25.0f, 25.0f, 25.0f}, 203.0f, 1000.0f, +1.0f);
-        const float3 b50_0 = tonemap_bt2390({50.0f, 50.0f, 50.0f}, 203.0f, 1000.0f, 0.0f);
-        check(std::fabs(b25_p1.x - b50_0.x) < 1e-5f, "BT.2390 +1 EV doubles linear exposure");
+        const float3 b25_p1 = tonemap_bt2446a({25.0f, 25.0f, 25.0f}, 203.0f, 1000.0f, +1.0f);
+        const float3 b50_0 = tonemap_bt2446a({50.0f, 50.0f, 50.0f}, 203.0f, 1000.0f, 0.0f);
+        check(std::fabs(b25_p1.x - b50_0.x) < 1e-5f, "BT.2446A +1 EV doubles linear exposure");
 
-        const float3 a50_p1 = tonemap_agx({50.0f, 30.0f, 15.0f}, 203.0f, +1.0f);
-        const float3 a100_0 = tonemap_agx({100.0f, 60.0f, 30.0f}, 203.0f, 0.0f);
+        const float3 a50_p1 = tonemap_agx({50.0f, 30.0f, 15.0f}, 203.0f, 1000.0f, +1.0f);
+        const float3 a100_0 = tonemap_agx({100.0f, 60.0f, 30.0f}, 203.0f, 1000.0f, 0.0f);
         check(std::fabs(a50_p1.x - a100_0.x) < 1e-5f &&
               std::fabs(a50_p1.y - a100_0.y) < 1e-5f &&
               std::fabs(a50_p1.z - a100_0.z) < 1e-5f,

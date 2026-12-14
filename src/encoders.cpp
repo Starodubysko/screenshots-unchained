@@ -670,7 +670,7 @@ void build_sdr_rgb8(
     const bool is_hdr = (raw.color_kind != SourceColorKind::Srgb);
     const bool apply_dither = opts.dithering &&
         (is_hdr || raw.dxgi_format == 10 || raw.dxgi_format == 24 || raw.dxgi_format == 240);
-    const Bt2390Context bt_ctx = make_bt2390_context(
+    const Bt2446aContext bt_ctx = make_bt2446a_context(
         opts.paper_white_nits, opts.reported_peak_nits, opts.exposure_ev);
     const int curve_idx = static_cast<int>(opts.tone_curve);
 
@@ -681,8 +681,8 @@ void build_sdr_rgb8(
                 float3 srgb;
                 if (is_hdr) {
                     const float3 nits = decode_pixel_to_bt709_nits(raw, idx);
-                    const float3 lin_sdr = (curve_idx == 0)
-                        ? tonemap_bt2390_fast(nits, bt_ctx)
+                    const float3 lin_sdr = (curve_idx == 1)
+                        ? tonemap_bt2446a_fast(nits, bt_ctx)
                         : tonemap_linear_sdr(nits, curve_idx, opts.exposure_ev, opts.paper_white_nits, opts.reported_peak_nits);
                     srgb = linear_to_srgb(lin_sdr);
                 } else {
@@ -715,7 +715,7 @@ void build_sdr_rgb_hi(
     const uint32_t h = raw.height;
     out_rgb.resize(static_cast<size_t>(w) * h * 6u);
     const bool is_hdr = (raw.color_kind != SourceColorKind::Srgb);
-    const Bt2390Context bt_ctx = make_bt2390_context(
+    const Bt2446aContext bt_ctx = make_bt2446a_context(
         opts.paper_white_nits, opts.reported_peak_nits, opts.exposure_ev);
     const int curve_idx = static_cast<int>(opts.tone_curve);
     const long max_code = (1L << bit_depth) - 1L;
@@ -729,8 +729,8 @@ void build_sdr_rgb_hi(
                 float3 srgb;
                 if (is_hdr) {
                     const float3 nits = decode_pixel_to_bt709_nits(raw, idx);
-                    const float3 lin_sdr = (curve_idx == 0)
-                        ? tonemap_bt2390_fast(nits, bt_ctx)
+                    const float3 lin_sdr = (curve_idx == 1)
+                        ? tonemap_bt2446a_fast(nits, bt_ctx)
                         : tonemap_linear_sdr(nits, curve_idx, opts.exposure_ev, opts.paper_white_nits, opts.reported_peak_nits);
                     srgb = linear_to_srgb(lin_sdr);
                 } else {
@@ -1668,8 +1668,7 @@ bool encode_and_write_capture(
             ok = encode_jxl_rgb_impl(opts.output_path, raw.width, raw.height, 8, rgb8.data(), false, opts.jxl_quality, primary_io, error, primary_threads);
             break;
         }
-        case ExportFormat::JxlSdr12:
-        case ExportFormat::JxlSdr16: {
+        case ExportFormat::JxlSdr12: {
             if (raw.color_kind == SourceColorKind::Srgb &&
                 (raw.dxgi_format == 24 || raw.dxgi_format == 240) &&
                 !raw.sdr_is_linear) {

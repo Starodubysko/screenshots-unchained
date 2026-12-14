@@ -210,7 +210,6 @@ const char *export_format_label(ExportFormat f) {
     case ExportFormat::ExrHdr16: return "ExrHdr16";
     case ExportFormat::JxlSdr8:  return "JxlSdr8";
     case ExportFormat::JxlHdr:   return "JxlHdr";
-    case ExportFormat::JxlSdr16: return "JxlSdr16";
     case ExportFormat::JxlSdr12: return "JxlSdr12";
     default:                     return "Unknown";
     }
@@ -273,9 +272,9 @@ const char *viewfinder_mode_label(ViewfinderMode m) {
 
 const char *tone_curve_label(ToneCurve c) {
     switch (c) {
-    case ToneCurve::Bt2390:  return "BT.2390";
-    case ToneCurve::AgX:     return "AgX";
     case ToneCurve::Neutral: return "Neutral";
+    case ToneCurve::Bt2446a: return "BT.2446A";
+    case ToneCurve::AgX:     return "AgX";
     default:                 return "Unknown";
     }
 }
@@ -1067,12 +1066,9 @@ void draw_format_section(UiFrameContext &fc) {
             ExportFormat::JxlSdr8,
             ExportFormat::JxlSdr12,
         };
-        const ExportFormat ui_export = (s.export_format == ExportFormat::JxlSdr16)
-            ? ExportFormat::JxlSdr12
-            : s.export_format;
         int fmt_idx = 0;
         for (int i = 0; i < IM_ARRAYSIZE(kExportMap); ++i) {
-            if (kExportMap[i] == ui_export) {
+            if (kExportMap[i] == s.export_format) {
                 fmt_idx = i;
                 break;
             }
@@ -1125,7 +1121,7 @@ void draw_format_section(UiFrameContext &fc) {
                         s.sdr_copy_depth = (dep_idx == 0) ? SdrCopyDepth::Bits8 : SdrCopyDepth::Bits12;
                         fc.changed = true;
                     }
-                    tooltip("8-bit (default) applies blue-noise dithering for compact files.\n"
+                    tooltip("8-bit (default) saves smaller files and dithers to prevent banding.\n"
                             "12-bit keeps HDR-to-sRGB shadow precision, matching 16-bit PNG.", dep_hovered);
                 } else {
                     static constexpr const char *kSdrDepthItems[] = {"8-bit", "16-bit"};
@@ -1134,7 +1130,7 @@ void draw_format_section(UiFrameContext &fc) {
                         s.sdr_copy_depth = (dep_idx == 0) ? SdrCopyDepth::Bits8 : SdrCopyDepth::Bits16;
                         fc.changed = true;
                     }
-                    tooltip("8-bit (default) applies blue-noise dithering for compact files.\n"
+                    tooltip("8-bit (default) saves smaller files and dithers to prevent banding.\n"
                             "16-bit keeps tone-mapped precision, matching 12-bit JXL.\n"
                             "PNG uses 16-bit because it supports only 8-bit and 16-bit containers.", dep_hovered);
                 }
@@ -1144,8 +1140,7 @@ void draw_format_section(UiFrameContext &fc) {
         const bool hdr_uses_jxl =
             (s.export_format == ExportFormat::JxlHdr ||
              s.export_format == ExportFormat::JxlSdr8 ||
-             s.export_format == ExportFormat::JxlSdr12 ||
-             s.export_format == ExportFormat::JxlSdr16) ||
+             s.export_format == ExportFormat::JxlSdr12) ||
             (is_hdr_export_format(s.export_format) && fc.eff_sdr_copy == SdrCopyFormat::Jxl);
         if (hdr_uses_jxl) {
             fc.changed |= draw_jxl_quality_selector(s);
@@ -1153,11 +1148,9 @@ void draw_format_section(UiFrameContext &fc) {
     } else {
         const ExportFormat base_sdr = is_sdr_export_format(s.sdr_export_format) ? s.sdr_export_format : ExportFormat::PngSdr16;
         bool sdr_is_jxl = (base_sdr == ExportFormat::JxlSdr8 ||
-                           base_sdr == ExportFormat::JxlSdr12 ||
-                           base_sdr == ExportFormat::JxlSdr16);
+                           base_sdr == ExportFormat::JxlSdr12);
         bool sdr_is_high = (base_sdr == ExportFormat::PngSdr16 ||
-                            base_sdr == ExportFormat::JxlSdr12 ||
-                            base_sdr == ExportFormat::JxlSdr16);
+                            base_sdr == ExportFormat::JxlSdr12);
 
         static constexpr const char *kSdrFmtItems[] = {"PNG", "JXL"};
         int fmt_sel = sdr_is_jxl ? 1 : 0;
@@ -1183,7 +1176,7 @@ void draw_format_section(UiFrameContext &fc) {
                     s.sdr_export_format = (dep_sel == 1) ? ExportFormat::JxlSdr12 : ExportFormat::JxlSdr8;
                     fc.changed = true;
                 }
-                tooltip("8-bit applies blue-noise dithering for compact files.\n"
+                tooltip("8-bit saves smaller files and dithers to prevent banding.\n"
                         "12-bit (default) keeps swapchain precision, matching 16-bit PNG.", dep_hovered);
             } else if (sdr_is_jxl) {
                 static constexpr const char *kDepthJxl10[] = {"8-bit", "10-bit"};
@@ -1193,7 +1186,7 @@ void draw_format_section(UiFrameContext &fc) {
                     s.sdr_export_format = (dep_sel == 1) ? ExportFormat::JxlSdr12 : ExportFormat::JxlSdr8;
                     fc.changed = true;
                 }
-                tooltip("8-bit applies blue-noise dithering for compact files.\n"
+                tooltip("8-bit saves smaller files and dithers to prevent banding.\n"
                         "10-bit (default) keeps exact 10-bit swapchain values in smaller files.", dep_hovered);
             } else {
                 static constexpr const char *kDepthPng[] = {"8-bit", "16-bit"};
@@ -1204,11 +1197,11 @@ void draw_format_section(UiFrameContext &fc) {
                     fc.changed = true;
                 }
                 if (jxl_12bit_sdr) {
-                    tooltip("8-bit applies blue-noise dithering for compact files.\n"
+                    tooltip("8-bit saves smaller files and dithers to prevent banding.\n"
                             "16-bit (default) keeps swapchain precision, matching 12-bit JXL.\n"
                             "PNG uses 16-bit because it supports only 8-bit and 16-bit containers.", dep_hovered);
                 } else {
-                    tooltip("8-bit applies blue-noise dithering for compact files.\n"
+                    tooltip("8-bit saves smaller files and dithers to prevent banding.\n"
                             "16-bit (default) keeps exact 10-bit values, matching 10-bit JXL.\n"
                             "PNG uses 16-bit because it supports only 8-bit and 16-bit containers.", dep_hovered);
                 }
@@ -1244,9 +1237,9 @@ void draw_format_section(UiFrameContext &fc) {
     ImGui::EndDisabled();
     tooltip(depth_api_ok
         ? "Saves linear depth from ReShade's Generic Depth add-on.\n"
-          "Embeds float Z in OpenEXR or saves a 16-bit *_depth.png.\n"
+          "Embeds float Z in OpenEXR or saves a 16-bit *_depth.png\n"
           "Raw game depth lacks antialiasing, so supersample for clean edges.\n"
-          "Verify alignment with DisplayDepth.fx."
+          "Verify alignment with DisplayDepth.fx"
         : "Depth Map requires DirectX 11 or 12.\n"
           "Unavailable on this graphics API.",
         ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled));
@@ -1258,23 +1251,16 @@ void draw_tonemap_section(UiFrameContext &fc) {
     }
     ImGui::Separator();
 
-    static constexpr const char *kCurveItems[] = {"Neutral", "BT.2390", "AgX"};
-    static constexpr ToneCurve kCurveMap[] = {ToneCurve::Neutral, ToneCurve::Bt2390, ToneCurve::AgX};
-    int curve_idx = 0;
-    for (int i = 0; i < IM_ARRAYSIZE(kCurveMap); ++i) {
-        if (kCurveMap[i] == fc.s.tone_curve) {
-            curve_idx = i;
-            break;
-        }
-    }
+    static constexpr const char *kCurveItems[] = {"Neutral", "BT.2446A", "AgX"};
+    int curve_idx = std::clamp(static_cast<int>(fc.s.tone_curve), 0, 2);
     bool curve_hovered = false;
     if (draw_segmented("Curve", curve_idx, kCurveItems, IM_ARRAYSIZE(kCurveItems), "su_curve", &curve_hovered)) {
-        fc.s.tone_curve = kCurveMap[curve_idx];
+        fc.s.tone_curve = static_cast<ToneCurve>(curve_idx);
         fc.changed = true;
     }
     tooltip("Tone-maps the SDR preview and SDR exports without altering HDR files.\n"
-            "Neutral (default) keeps shadows and midtones linear with smooth rolloff.\n"
-            "BT.2390 follows the ITU-R broadcast rolloff curve.\n"
+            "Neutral (default) stays closest to native SDR brightness with smooth highlight rolloff.\n"
+            "BT.2446A deepens midtones for stronger HDR punch and maximum highlight detail.\n"
             "AgX softly desaturates bright highlights toward white.", curve_hovered);
 
     const bool ev_locked = begin_slider_reset_lock("Exposure");
@@ -1455,7 +1441,7 @@ void draw_debug_section(UiFrameContext &fc) {
             }
             fc.changed = true;
         }
-        tooltip("Registers the add-on under [ADDON] LoadFromDllMain in ReShade.ini.\n"
+        tooltip("Registers the add-on under [ADDON] LoadFromDllMain in ReShade.ini\n"
                 "Loads hooks at startup so games detect HDR on next launch.");
         if (!fc.inst->early_load_error.empty()) {
             ImGui::PushStyleColor(ImGuiCol_Text, error_text_color());
@@ -1629,7 +1615,7 @@ void draw_advanced_section(UiFrameContext &fc) {
     dir_hovered |= ImGui::IsItemHovered();
     if (dir_hovered) {
         const std::string dir_tip =
-            "Leave blank to save in Screenshots Unchained next to ReShade.ini.\n"
+            "Leave blank to save in Screenshots Unchained next to ReShade.ini\n"
             "Supports relative or full folder paths.\n"
             "Current: " + path_to_utf8(resolve_output_dir(s));
         tooltip(dir_tip.c_str(), true);

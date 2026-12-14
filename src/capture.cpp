@@ -691,7 +691,6 @@ std::filesystem::path build_capture_path(const Settings &s, ExportFormat effecti
         ext = L".exr";
     } else if (effective_fmt == ExportFormat::JxlSdr8 ||
                effective_fmt == ExportFormat::JxlSdr12 ||
-               effective_fmt == ExportFormat::JxlSdr16 ||
                effective_fmt == ExportFormat::JxlHdr) {
         ext = L".jxl";
     }

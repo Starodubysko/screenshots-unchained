@@ -87,7 +87,7 @@ Texture2D tBlueNoise : register(t1);
 
 cbuffer ViewfinderCB : register(b0) {
     uint g_mode;              // 0=Normal, 1=ElZone, 2=Zebra, 3=GamutWarning
-    uint g_curve;             // 0=Bt2390, 1=AgX, 2=Neutral
+    uint g_curve;             // 0=Neutral, 1=Bt2446a, 2=AgX
     uint g_dithering;
     uint g_frame_index;
     uint g_repair_mode;       // 0=srgb+dither, 1=linear_to_srgb+dither, 2=srgb_to_linear+dither, 3=fp16_linear_srgb_dither
@@ -95,21 +95,20 @@ cbuffer ViewfinderCB : register(b0) {
     float g_paper_white_nits;
     float g_reported_peak_nits;
     float g_dither_inv_steps;
-    float g_bt_src_e;
-    float g_bt_inv_src_e;
-    float g_bt_target;
-    float g_bt_ks;
-    float g_bt_ks_nits;
-    float g_bt_inv_one_minus_ks;
-    float g_neutral_t;
-    float g_neutral_alpha;
-    uint3 g_pad;
+    float g_bt_inv_l_hdr;
+    float g_bt_rho_hdr_minus_1;
+    float g_bt_inv_log_rho_hdr;
+    float g_neutral_peak;
+    float g_neutral_inv_peak_sq;
+    uint2 g_pad;
 };
 
 static const float3 kLuma709 = float3(0.2126, 0.7152, 0.0722);
 static const float kDiffuseWhiteNits = 203.0;
 static const float kScRgbUnitNits = 80.0;
 static const float kPqPeakNits = 10000.0;
+static const float kBt2446aLogRhoSdr = 1.73993229;
+static const float kBt2446aInvRhoSdrMinus1 = 0.21290377;
 
 float3 SanitizeFinite3(float3 v) {
     uint3 exp_bits = asuint(v) & 0x7F800000u;
@@ -222,20 +221,6 @@ float3 PqToNits(float3 e) {
     return kPqPeakNits * pow(num / den, 1.0 / m1);
 }
 
-float NitsToPqScalar(float nits) {
-    if (!IsFiniteF(nits) || nits <= 0.0) {
-        return 0.0;
-    }
-    const float m1 = 2610.0 / 16384.0;
-    const float m2 = (2523.0 / 4096.0) * 128.0;
-    const float c1 = 3424.0 / 4096.0;
-    const float c2 = (2413.0 / 4096.0) * 32.0;
-    const float c3 = (2392.0 / 4096.0) * 32.0;
-    float l = saturate(nits / kPqPeakNits);
-    float lm1 = pow(max(l, 0.0), m1);
-    return saturate(pow((c1 + c2 * lm1) / (1.0 + c3 * lm1), m2));
-}
-
 float3 Bt2020ToBt709(float3 c) {
     return float3(
         1.6604910 * c.x - 0.5876411 * c.y - 0.0728499 * c.z,
@@ -243,40 +228,45 @@ float3 Bt2020ToBt709(float3 c) {
         -0.0181508 * c.x - 0.1005789 * c.y + 1.1187297 * c.z);
 }
 
-float Bt2390Scalar(float nits) {
-    if (!IsFiniteF(nits) || nits <= 0.0 || g_bt_src_e <= 1e-6) return 0.0;
-    if (nits <= g_bt_ks_nits) return nits;
-    float e = min(NitsToPqScalar(nits) * g_bt_inv_src_e, 1.0);
-    if (e > g_bt_ks && g_bt_inv_one_minus_ks > 0.0) {
-        float t = (e - g_bt_ks) * g_bt_inv_one_minus_ks;
-        float t2 = t * t;
-        float t3 = t2 * t;
-        e = (2.0 * t3 - 3.0 * t2 + 1.0) * g_bt_ks +
-            (t3 - 2.0 * t2 + t) * (1.0 - g_bt_ks) +
-            (-2.0 * t3 + 3.0 * t2) * g_bt_target;
+float Bt2446aScalar(float nits) {
+    if (!IsFiniteF(nits) || nits <= 0.0) {
+        return 0.0;
     }
-    float pq = e * g_bt_src_e;
-    const float m1 = 2610.0 / 16384.0;
-    const float m2 = (2523.0 / 4096.0) * 128.0;
-    const float c1 = 3424.0 / 4096.0;
-    const float c2 = (2413.0 / 4096.0) * 32.0;
-    const float c3 = (2392.0 / 4096.0) * 32.0;
-    float p = pow(saturate(pq), 1.0 / m2);
-    return kPqPeakNits * pow(max(p - c1, 0.0) / max(c2 - c3 * p, 1e-7), 1.0 / m1);
+    float y = min(nits * g_bt_inv_l_hdr, 1.0);
+    float yp = pow(max(y, 0.0), 1.0 / 2.4);
+    float yp_c = log(max(1.0 + g_bt_rho_hdr_minus_1 * yp, 1e-7)) * g_bt_inv_log_rho_hdr;
+    float yc = 0.0;
+    if (yp_c <= 0.7399) {
+        yc = 1.0770 * yp_c;
+    } else if (yp_c < 0.9909) {
+        yc = (-1.1510 * yp_c + 2.7811) * yp_c - 0.6302;
+    } else {
+        yc = 0.5000 * yp_c + 0.5000;
+    }
+    float ysdr_p = saturate((exp(yc * kBt2446aLogRhoSdr) - 1.0) * kBt2446aInvRhoSdrMinus1);
+    return pow(max(ysdr_p, 0.0), 2.4);
 }
 
-float3 TonemapBt2390Scaled(float3 gamut_nits) {
+float3 TonemapBt2446aScaled(float3 gamut_nits) {
     float gain = g_exp_scale * (kDiffuseWhiteNits / max(g_paper_white_nits, 1.0));
     float3 exposed = gamut_nits * gain;
     float luma = dot(exposed, kLuma709);
     if (!IsFiniteF(luma) || luma <= 1e-6) {
         return float3(0.0, 0.0, 0.0);
     }
-    float luma_tm = Bt2390Scalar(luma);
-    return exposed * (luma_tm / luma) / kDiffuseWhiteNits;
+    float luma_tm = Bt2446aScalar(luma);
+    return exposed * (luma_tm / luma);
 }
 
-float3 TonemapAgX(float3 gamut_nits) {
+float NeutralShoulderScalar(float x) {
+    if (!IsFiniteF(x) || x <= 0.0) {
+        return 0.0;
+    }
+    float c = min(x, g_neutral_peak);
+    return min(1.0, (c * (1.0 + c * g_neutral_inv_peak_sq)) / (1.0 + c));
+}
+
+float3 TonemapAgXScaled(float3 gamut_nits) {
     float gain = g_exp_scale / max(g_paper_white_nits, 1.0);
     float3 c = gamut_nits * gain;
     if (!all(IsFinite3(c))) {
@@ -286,15 +276,14 @@ float3 TonemapAgX(float3 gamut_nits) {
         0.84247906 * c.x + 0.07843360 * c.y + 0.07922375 * c.z,
         0.04232824 * c.x + 0.87846864 * c.y + 0.07916613 * c.z,
         0.04237565 * c.x + 0.07843360 * c.y + 0.87914297 * c.z);
-    v = saturate((log2(max(v, 1e-10)) + 12.47393) / 16.5);
-    float3 v2 = v * v;
-    float3 v4 = v2 * v2;
-    v = 15.5 * (v4 * v2) - 40.14 * (v4 * v) + 31.96 * v4 - 6.868 * (v2 * v) + 0.4298 * v2 + 0.1191 * v - 0.00232;
-    float3 out_col = float3(
+    v = float3(
+        NeutralShoulderScalar(max(v.x, 0.0)),
+        NeutralShoulderScalar(max(v.y, 0.0)),
+        NeutralShoulderScalar(max(v.z, 0.0)));
+    return float3(
         1.19687900 * v.x - 0.09802088 * v.y - 0.09902974 * v.z,
         -0.05289685 * v.x + 1.15190313 * v.y - 0.09896118 * v.z,
         -0.05297163 * v.x - 0.09804345 * v.y + 1.15107367 * v.z);
-    return SrgbToLinear(saturate(out_col));
 }
 
 float3 TonemapNeutralScaled(float3 gamut_nits) {
@@ -305,15 +294,7 @@ float3 TonemapNeutralScaled(float3 gamut_nits) {
     if (!IsFiniteF(luma) || luma <= 1e-6) {
         return float3(0.0, 0.0, 0.0);
     }
-    const float knee = 0.55;
-    float3 scaled = c;
-    if (luma > knee) {
-        const float d = 1.0 - knee;
-        float t = min(luma - knee, g_neutral_t);
-        float new_luma = min(1.0, knee + d * (t * (1.0 + g_neutral_alpha * t)) / (t + d));
-        scaled = c * (new_luma / luma);
-    }
-    return scaled;
+    return c * (NeutralShoulderScalar(luma) / luma);
 }
 
 float3 ElZoneColor(float y_nits) {
@@ -371,37 +352,32 @@ float3 RunViewfinderSrgb(float3 nits709, float4 sv_pos) {
         float y = dot(gamut_nits, kLuma709);
         result = ElZoneColor(y);
     } else {
-        float3 lin_sdr;
-        if (g_curve == 1u) {
-            lin_sdr = TonemapAgX(gamut_nits);
-        } else {
-            float3 scaled = (g_curve == 2u)
-                ? TonemapNeutralScaled(gamut_nits)
-                : TonemapBt2390Scaled(gamut_nits);
-            lin_sdr = GamutClipLinearRgb01(scaled);
-        }
+        float3 scaled = (g_curve == 1u)
+            ? TonemapBt2446aScaled(gamut_nits)
+            : ((g_curve == 2u) ? TonemapAgXScaled(gamut_nits) : TonemapNeutralScaled(gamut_nits));
+        float3 lin_sdr = GamutClipLinearRgb01(scaled);
 
         result = ApplySrgbDither(LinearToSrgb(lin_sdr), sv_pos.xy);
 
         if (g_mode == 2u) {
             float pw = max(g_paper_white_nits, 1.0);
             bool clipped = false;
-            if (g_curve == 1u) {
+            if (g_curve == 2u) {
                 float3 c = gamut_nits * g_exp_scale / pw;
                 float3 v = float3(
                     0.84247906 * c.x + 0.07843360 * c.y + 0.07922375 * c.z,
                     0.04232824 * c.x + 0.87846864 * c.y + 0.07916613 * c.z,
                     0.04237565 * c.x + 0.07843360 * c.y + 0.87914297 * c.z);
-                clipped = max(v.x, max(v.y, v.z)) >= 16.29175;
-            } else if (g_curve == 2u) {
-                float clip_nits = max(g_reported_peak_nits, 1.25 * pw);
-                float luma_nits = dot(gamut_nits, kLuma709);
-                clipped = (luma_nits * g_exp_scale) >= clip_nits;
-            } else {
+                clipped = max(v.x, max(v.y, v.z)) >= max(g_reported_peak_nits / pw, 1.25);
+            } else if (g_curve == 1u) {
                 float pw_scale = kDiffuseWhiteNits / pw;
                 float clip_nits = max(g_reported_peak_nits * pw_scale, kDiffuseWhiteNits);
                 float luma_nits = dot(gamut_nits, kLuma709);
                 clipped = (luma_nits * g_exp_scale * pw_scale) >= clip_nits;
+            } else {
+                float clip_nits = max(g_reported_peak_nits, 1.25 * pw);
+                float luma_nits = dot(gamut_nits, kLuma709);
+                clipped = (luma_nits * g_exp_scale) >= clip_nits;
             }
             if (clipped) {
                 float phase = float(g_frame_index % 1000u) * 0.03;

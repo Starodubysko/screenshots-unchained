@@ -37,17 +37,14 @@ struct alignas(16) ViewfinderCB {
     float paper_white_nits;
     float reported_peak_nits;
     float dither_inv_steps;
-    float bt_src_e;
-    float bt_inv_src_e;
-    float bt_target;
-    float bt_ks;
-    float bt_ks_nits;
-    float bt_inv_one_minus_ks;
-    float neutral_t;
-    float neutral_alpha;
-    uint32_t pad[3];
+    float bt_inv_l_hdr;
+    float bt_rho_hdr_minus_1;
+    float bt_inv_log_rho_hdr;
+    float neutral_peak;
+    float neutral_inv_peak_sq;
+    uint32_t pad[2];
 };
-static_assert(sizeof(ViewfinderCB) == 80);
+static_assert(sizeof(ViewfinderCB) == 64);
 
 struct GpuResources {
     reshade::api::device *dev = nullptr;
@@ -467,14 +464,9 @@ void draw_fullscreen_pass_locked(
     const float eff_peak = compute_effective_reported_peak_nits(s, hk.native_hdr_display, hk.real_display_peak_nits);
     const float ev = std::isfinite(s.exposure_ev) ? s.exposure_ev : 0.0f;
     const float pw = std::max(color::sanitize_finite(s.paper_white_nits), 1.0f);
-    const color::Bt2390Context bt_ctx = color::make_bt2390_context(pw, eff_peak, ev);
+    const color::Bt2446aContext bt_ctx = color::make_bt2446a_context(pw, eff_peak, ev);
+    const color::NeutralShoulderParams sp = color::make_neutral_shoulder_params(pw, eff_peak);
     const bool have_bn = (g_blue_noise_ptr != nullptr && g_blue_noise_size == kBlueNoiseBytes);
-
-    constexpr float kNeutralKnee = 0.55f;
-    constexpr float kNeutralD = 1.0f - kNeutralKnee;
-    const float neutral_p = std::max(eff_peak / pw, 1.25f);
-    const float neutral_t = std::max(neutral_p - kNeutralKnee, kNeutralD + 1e-4f);
-    const float neutral_alpha = kNeutralD / (neutral_t * neutral_t);
 
     ViewfinderCB cb{};
     cb.mode = static_cast<uint32_t>(s.viewfinder_mode);
@@ -486,14 +478,11 @@ void draw_fullscreen_pass_locked(
     cb.paper_white_nits = pw;
     cb.reported_peak_nits = eff_peak;
     cb.dither_inv_steps = (hk.real_display_bpc >= 10u) ? (1.0f / 1023.0f) : (1.0f / 255.0f);
-    cb.bt_src_e = bt_ctx.src_e;
-    cb.bt_inv_src_e = bt_ctx.inv_src_e;
-    cb.bt_target = bt_ctx.target;
-    cb.bt_ks = bt_ctx.ks;
-    cb.bt_ks_nits = bt_ctx.ks_nits;
-    cb.bt_inv_one_minus_ks = bt_ctx.inv_one_minus_ks;
-    cb.neutral_t = neutral_t;
-    cb.neutral_alpha = neutral_alpha;
+    cb.bt_inv_l_hdr = bt_ctx.inv_l_hdr;
+    cb.bt_rho_hdr_minus_1 = bt_ctx.rho_hdr_minus_1;
+    cb.bt_inv_log_rho_hdr = bt_ctx.inv_log_rho_hdr;
+    cb.neutral_peak = sp.peak;
+    cb.neutral_inv_peak_sq = sp.inv_peak_sq;
 
     const resource_view srvs[2] = {g_gpu.scratch_srv, g_gpu.blue_noise_srv};
     cmd->bind_render_targets_and_depth_stencil(1, &rtv);
