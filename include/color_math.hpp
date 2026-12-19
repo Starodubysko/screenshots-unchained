@@ -319,6 +319,15 @@ inline float half_to_float(uint16_t h) {
 
 inline constexpr float kBt2446aLogRhoSdr = 1.73993229f;
 inline constexpr float kBt2446aInvRhoSdrMinus1 = 0.21290377f;
+inline constexpr float kMinExposureEv = -32.0f;
+inline constexpr float kMaxExposureEv = 32.0f;
+inline constexpr float kMaxTonePeakNits = 1000000.0f;
+
+inline float sanitize_exposure_ev(float exposure_ev) noexcept {
+    return std::isfinite(exposure_ev)
+        ? std::clamp(exposure_ev, kMinExposureEv, kMaxExposureEv)
+        : 0.0f;
+}
 
 struct Bt2446aContext {
     float gain = 1.0f;
@@ -334,10 +343,10 @@ inline Bt2446aContext make_bt2446a_context(
     Bt2446aContext ctx;
     const float pw = std::max(sanitize_finite(paper_white_nits), 1.0f);
     const float pw_scale = kDiffuseWhiteNits / pw;
-    const float ev = std::isfinite(exposure_ev) ? exposure_ev : 0.0f;
+    const float ev = sanitize_exposure_ev(exposure_ev);
     ctx.gain = std::exp2(ev) * pw_scale;
-    const float rep_peak = std::max(sanitize_finite(reported_peak_nits), 1.0f);
-    const float l_hdr = std::max(rep_peak * pw_scale, kDiffuseWhiteNits);
+    const float rep_peak = std::clamp(sanitize_finite(reported_peak_nits), 1.0f, kMaxTonePeakNits);
+    const float l_hdr = std::clamp(rep_peak * pw_scale, kDiffuseWhiteNits, kMaxTonePeakNits * 10.0f);
     ctx.inv_l_hdr = 1.0f / l_hdr;
     const float rho_hdr = 1.0f + 32.0f * std::pow(l_hdr / kPqPeakNits, 1.0f / 2.4f);
     ctx.rho_hdr_minus_1 = rho_hdr - 1.0f;
@@ -395,8 +404,8 @@ struct NeutralShoulderParams {
 
 inline NeutralShoulderParams make_neutral_shoulder_params(float paper_white_nits, float reported_peak_nits) {
     const float pw = std::max(sanitize_finite(paper_white_nits), 1.0f);
-    const float rep_peak = std::max(sanitize_finite(reported_peak_nits), 1.0f);
-    const float p = std::max(rep_peak / pw, 1.25f);
+    const float rep_peak = std::clamp(sanitize_finite(reported_peak_nits), 1.0f, kMaxTonePeakNits);
+    const float p = std::clamp(rep_peak / pw, 1.25f, kMaxTonePeakNits);
     return {p, 1.0f / (p * p)};
 }
 
@@ -410,7 +419,7 @@ inline float neutral_shoulder_scalar(float x, const NeutralShoulderParams &sp) {
 
 inline float3 tonemap_agx(float3 rgb_nits, float paper_white_nits, float reported_peak_nits, float exposure_ev) {
     const float pw = std::max(sanitize_finite(paper_white_nits), 1.0f);
-    const float gain = std::exp2(std::isfinite(exposure_ev) ? exposure_ev : 0.0f) / pw;
+    const float gain = std::exp2(sanitize_exposure_ev(exposure_ev)) / pw;
     const float3 c = soft_clip_bt709_gamut(rgb_nits) * gain;
     if (!std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z)) {
         return {};
@@ -444,7 +453,7 @@ inline float3 tonemap_agx(float3 rgb_nits, float paper_white_nits, float reporte
 
 inline float3 tonemap_neutral(float3 rgb_nits, float paper_white_nits, float reported_peak_nits, float exposure_ev) {
     const float pw = std::max(sanitize_finite(paper_white_nits), 1.0f);
-    const float gain = std::exp2(std::isfinite(exposure_ev) ? exposure_ev : 0.0f) / pw;
+    const float gain = std::exp2(sanitize_exposure_ev(exposure_ev)) / pw;
     const float3 c = soft_clip_bt709_gamut(rgb_nits) * gain;
     const float luma = luma_bt709(c);
     if (!std::isfinite(luma) || luma <= 1e-6f) {
@@ -500,6 +509,17 @@ inline float3 tonemap_linear_sdr(
     case 2: return tonemap_agx(rgb_nits, paper_white_nits, reported_peak_nits, exposure_ev);
     default: return tonemap_neutral(rgb_nits, paper_white_nits, reported_peak_nits, exposure_ev);
     }
+}
+
+inline float3 reencode_srgb_to_hdr10_pq(float3 srgb, float paper_white_nits) {
+    const float pw = std::clamp(sanitize_finite(paper_white_nits), 1.0f, kPqPeakNits);
+    const float3 nits709 = srgb_to_linear(srgb) * pw;
+    return nits_to_pq3(bt709_to_bt2020(nits709));
+}
+
+inline float3 reencode_srgb_to_scrgb(float3 srgb, float paper_white_nits) {
+    const float pw = std::clamp(sanitize_finite(paper_white_nits), 1.0f, kPqPeakNits);
+    return srgb_to_linear(srgb) * (pw / kScRgbUnitNits);
 }
 
 } // namespace su::color

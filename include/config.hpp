@@ -128,6 +128,7 @@ struct HotSettings {
     CaptureAltMode capture_alt_mode = CaptureAltMode::Right;
 
     ViewfinderMode viewfinder_mode = ViewfinderMode::Normal;
+    bool native_hdr_preview = false;
     ToneCurve tone_curve = ToneCurve::Neutral;
     float exposure_ev = 0.0f;
     float paper_white_nits = 203.0f;
@@ -193,6 +194,10 @@ inline bool is_sdr_export_format(ExportFormat f) {
     return !is_hdr_export_format(f);
 }
 
+inline bool is_valid_sdr_export_format(ExportFormat f) {
+    return is_sdr_export_format(f) || f == ExportFormat::ExrHdr16;
+}
+
 inline bool is_high_bit_depth_format(reshade::api::format f) {
     return f == reshade::api::format::r10g10b10a2_unorm ||
            f == reshade::api::format::b10g10r10a2_unorm ||
@@ -206,7 +211,7 @@ inline ExportFormat resolve_effective_export_format(
     if (is_hdr_source) {
         return s.export_format;
     }
-    ExportFormat f = is_sdr_export_format(s.sdr_export_format)
+    ExportFormat f = is_valid_sdr_export_format(s.sdr_export_format)
         ? s.sdr_export_format
         : ExportFormat::PngSdr16;
     if (!is_high_bit_depth_format(back_format)) {

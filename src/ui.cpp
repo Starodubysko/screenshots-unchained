@@ -13,6 +13,7 @@
 #include "ui.hpp"
 #include "capture.hpp"
 #include "config.hpp"
+#include "depth_capture.hpp"
 #include "display_hooks.hpp"
 #include "hotkey_input.hpp"
 #include "su_version.h"
@@ -59,6 +60,7 @@ struct UiFrameContext {
     ViewfinderTelemetry vf;
     HookTelemetry hk;
     CaptureTelemetry cap;
+    SwapchainUpgradeState upg;
     reshade::api::device_api api = static_cast<reshade::api::device_api>(0);
     bool is_d3d11 = false;
     bool is_d3d12 = false;
@@ -77,14 +79,23 @@ struct UiFrameContext {
     bool aborted_reset = false;
 };
 
+struct DepthProbeCache {
+    reshade::api::effect_runtime *runtime = nullptr;
+    DepthProbeInfo info{};
+    std::chrono::steady_clock::time_point last_probe{};
+    bool valid = false;
+};
+
 UiInstanceState g_ui[2];
 ImGuiID g_listening_id = 0;
 int g_listen_frame = 0;
 bool g_listen_snap_was_down = false;
 bool g_listen_ignore_snap_release = false;
-bool g_win_key_blocked_note = false;
+ImGuiID g_win_key_blocked_id = 0;
 ImGuiID g_reset_lock_id = 0;
 int g_reset_lock_frame = 0;
+bool g_sdr_last_high_bit = true;
+DepthProbeCache g_depth_probe_cache;
 bool g_overlay_open = false;
 reshade::api::effect_runtime *g_overlay_runtime = nullptr;
 
@@ -92,19 +103,49 @@ void clear_hotkey_listen_state() {
     g_listening_id = 0;
     g_listen_snap_was_down = false;
     g_listen_ignore_snap_release = false;
-    g_win_key_blocked_note = false;
+    g_win_key_blocked_id = 0;
 }
 
 void reset_overlay_ui_state() {
     clear_hotkey_listen_state();
     g_reset_lock_id = 0;
+    g_depth_probe_cache = DepthProbeCache{};
     for (auto &inst : g_ui) {
         inst.confirm_reset = false;
         inst.dir_was_active = false;
+        inst.dir_buf[0] = '\0';
+        inst.dir_synced.clear();
     }
     g_overlay_open = false;
     g_overlay_runtime = nullptr;
     on_overlay_closed_hotkeys();
+}
+
+DepthProbeInfo probe_depth_status_cached(reshade::api::effect_runtime *runtime) {
+    constexpr auto kDepthProbeInterval = std::chrono::milliseconds(250);
+    const auto now = std::chrono::steady_clock::now();
+    if (g_depth_probe_cache.valid &&
+        g_depth_probe_cache.runtime == runtime &&
+        (now - g_depth_probe_cache.last_probe) < kDepthProbeInterval) {
+        return g_depth_probe_cache.info;
+    }
+    const DepthProbeInfo info = probe_depth_status(runtime);
+    if (info.status != DepthCaptureStatus::Off) {
+        g_depth_probe_cache.runtime = runtime;
+        g_depth_probe_cache.info = info;
+        g_depth_probe_cache.last_probe = now;
+        g_depth_probe_cache.valid = true;
+    } else {
+        g_depth_probe_cache.valid = false;
+    }
+    return info;
+}
+
+bool is_swapchain_upgrade_skipped(const SwapchainUpgradeState &upg) {
+    return upg.skip_reason != SwapchainSkipReason::None &&
+           upg.skip_reason != SwapchainSkipReason::NonD3D11 &&
+           upg.skip_reason != SwapchainSkipReason::ModeOff &&
+           upg.skip_reason != SwapchainSkipReason::Not8Bit;
 }
 
 bool is_overlay_open_for(reshade::api::effect_runtime *runtime) {
@@ -125,25 +166,27 @@ bool is_light_theme() {
 }
 
 ImVec4 error_text_color() {
-    return is_light_theme()
-        ? ImVec4(0.76f, 0.14f, 0.14f, 1.0f)
-        : ImVec4(0.95f, 0.42f, 0.42f, 1.0f);
+    return is_light_theme() ? ImVec4(0.76f, 0.14f, 0.14f, 1.0f) : ImVec4(0.95f, 0.42f, 0.42f, 1.0f);
+}
+
+ImVec4 warning_text_color() {
+    return is_light_theme() ? ImVec4(0.68f, 0.38f, 0.04f, 1.0f) : ImVec4(0.96f, 0.74f, 0.28f, 1.0f);
 }
 
 ImVec4 blend_over_bg(const ImVec4 &fg, const ImVec4 &bg) {
     const float a = std::clamp(fg.w, 0.0f, 1.0f);
-    return ImVec4(
-        fg.x * a + bg.x * (1.0f - a),
-        fg.y * a + bg.y * (1.0f - a),
-        fg.z * a + bg.z * (1.0f - a),
-        1.0f);
+    return ImVec4(fg.x * a + bg.x * (1.0f - a), fg.y * a + bg.y * (1.0f - a), fg.z * a + bg.z * (1.0f - a), 1.0f);
 }
 
 ImVec4 contrast_text_for(const ImVec4 &surface) {
     const ImVec4 effective = blend_over_bg(surface, ImGui::GetStyleColorVec4(ImGuiCol_WindowBg));
-    return (color_luma(effective) > 0.55f)
-        ? ImVec4(0.08f, 0.09f, 0.11f, 1.0f)
-        : ImVec4(0.97f, 0.98f, 0.99f, 1.0f);
+    return (color_luma(effective) > 0.55f) ? ImVec4(0.08f, 0.09f, 0.11f, 1.0f) : ImVec4(0.97f, 0.98f, 0.99f, 1.0f);
+}
+
+void text_colored_wrapped(const ImVec4 &color, const char *text) {
+    ImGui::PushStyleColor(ImGuiCol_Text, color);
+    ImGui::TextWrapped("%s", text);
+    ImGui::PopStyleColor();
 }
 
 void text_disabled_wrapped(const char *fmt, ...) {
@@ -152,9 +195,13 @@ void text_disabled_wrapped(const char *fmt, ...) {
     va_start(args, fmt);
     std::vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
-    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-    ImGui::TextWrapped("%s", buf);
-    ImGui::PopStyleColor();
+    text_colored_wrapped(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), buf);
+}
+
+template <typename E, size_t N>
+const char *enum_label(E value, const char *const (&names)[N]) noexcept {
+    const auto idx = static_cast<size_t>(value);
+    return (idx < N) ? names[idx] : "Unknown";
 }
 
 const char *format_label(reshade::api::format f) {
@@ -203,97 +250,67 @@ const char *api_label(reshade::api::device_api api) {
 }
 
 const char *export_format_label(ExportFormat f) {
-    switch (f) {
-    case ExportFormat::PngSdr8:  return "PngSdr8";
-    case ExportFormat::PngSdr16: return "PngSdr16";
-    case ExportFormat::PngHdr16: return "PngHdr16";
-    case ExportFormat::ExrHdr16: return "ExrHdr16";
-    case ExportFormat::JxlSdr8:  return "JxlSdr8";
-    case ExportFormat::JxlHdr:   return "JxlHdr";
-    case ExportFormat::JxlSdr12: return "JxlSdr12";
-    default:                     return "Unknown";
-    }
+    static constexpr const char *kNames[] = {"PngSdr8", "PngSdr16", "PngHdr16", "ExrHdr16", "JxlSdr8", "JxlHdr", "JxlSdr12"};
+    return enum_label(f, kNames);
 }
 
 const char *sdr_copy_format_label(SdrCopyFormat f) {
-    switch (f) {
-    case SdrCopyFormat::Off: return "Off";
-    case SdrCopyFormat::Png: return "PNG";
-    case SdrCopyFormat::Jxl: return "JXL";
-    default:                 return "Unknown";
-    }
+    static constexpr const char *kNames[] = {"Off", "PNG", "JXL"};
+    return enum_label(f, kNames);
 }
 
 const char *sdr_copy_depth_label(SdrCopyDepth d) {
-    switch (d) {
-    case SdrCopyDepth::Bits8:  return "8-bit";
-    case SdrCopyDepth::Bits12: return "12-bit";
-    case SdrCopyDepth::Bits16: return "16-bit";
-    default:                   return "Unknown";
-    }
+    static constexpr const char *kNames[] = {"8-bit", "16-bit", "12-bit"};
+    return enum_label(d, kNames);
 }
 
 const char *jxl_quality_label(JxlQuality q) {
-    switch (q) {
-    case JxlQuality::Lossless: return "Lossless";
-    case JxlQuality::Balanced: return "Balanced";
-    case JxlQuality::Compact:  return "Compact";
-    default:                   return "Unknown";
-    }
+    static constexpr const char *kNames[] = {"Lossless", "Balanced", "Compact"};
+    return enum_label(q, kNames);
 }
 
 const char *exr_compression_label(ExrCompression c) {
-    switch (c) {
-    case ExrCompression::Piz:   return "PIZ";
-    case ExrCompression::Zip:   return "ZIP";
-    case ExrCompression::Pxr24: return "PXR24";
-    default:                    return "Unknown";
-    }
+    static constexpr const char *kNames[] = {"PIZ", "ZIP", "PXR24"};
+    return enum_label(c, kNames);
 }
 
 const char *exr_primaries_label(ExrPrimaries p) {
-    switch (p) {
-    case ExrPrimaries::Rec709:  return "Rec.709";
-    case ExrPrimaries::Rec2020: return "Rec.2020";
-    case ExrPrimaries::AcesCg:  return "ACEScg";
-    default:                    return "Unknown";
-    }
+    static constexpr const char *kNames[] = {"Rec.709", "Rec.2020", "ACEScg"};
+    return enum_label(p, kNames);
 }
 
 const char *viewfinder_mode_label(ViewfinderMode m) {
-    switch (m) {
-    case ViewfinderMode::Normal: return "Normal";
-    case ViewfinderMode::ElZone: return "ELZone";
-    case ViewfinderMode::Zebra:  return "Zebra";
-    case ViewfinderMode::Gamut:  return "Gamut";
-    default:                     return "Unknown";
-    }
+    static constexpr const char *kNames[] = {"Normal", "ELZone", "Zebra", "Gamut"};
+    return enum_label(m, kNames);
 }
 
 const char *tone_curve_label(ToneCurve c) {
-    switch (c) {
-    case ToneCurve::Neutral: return "Neutral";
-    case ToneCurve::Bt2446a: return "BT.2446A";
-    case ToneCurve::AgX:     return "AgX";
-    default:                 return "Unknown";
-    }
+    static constexpr const char *kNames[] = {"Neutral", "BT.2446A", "AgX"};
+    return enum_label(c, kNames);
 }
 
 const char *swapchain_upgrade_label(SwapchainUpgradeMode m) {
-    switch (m) {
-    case SwapchainUpgradeMode::Auto10Bit: return "Auto10Bit";
-    case SwapchainUpgradeMode::ForceFp16: return "ForceFp16";
-    case SwapchainUpgradeMode::Off:       return "Off";
-    default:                              return "Unknown";
-    }
+    static constexpr const char *kNames[] = {"Auto10Bit", "ForceFp16", "Off"};
+    return enum_label(m, kNames);
 }
 
 const char *output_dir_mode_label(OutputDirMode m) {
-    switch (m) {
-    case OutputDirMode::Default:        return "Default";
-    case OutputDirMode::CustomRelative: return "Custom-Relative";
-    case OutputDirMode::CustomAbsolute: return "Custom-Absolute";
-    default:                            return "Unknown";
+    static constexpr const char *kNames[] = {"Default", "Custom-Relative", "Custom-Absolute"};
+    return enum_label(m, kNames);
+}
+
+const char *depth_unavailable_message(DepthCaptureStatus status) noexcept {
+    switch (status) {
+    case DepthCaptureStatus::EffectsOff:
+        return "Depth will not save: effects are off. Turn effects on or set [DEPTH] DepthCopyBeforeClears=1 in ReShade.ini";
+    case DepthCaptureStatus::MsaaUnsupported:
+        return "Depth will not save: MSAA depth unsupported. Turn off MSAA in-game.";
+    case DepthCaptureStatus::NoDepthSrv:
+        return "Depth will not save: no depth buffer found. Check Generic Depth in ReShade's Add-ons tab.";
+    case DepthCaptureStatus::UnsupportedApi:
+        return "Depth will not save: requires DirectX 11 or 12.";
+    default:
+        return "Depth will not save: depth buffer unavailable.";
     }
 }
 
@@ -420,15 +437,38 @@ bool is_disallowed_hotkey_vk(int vk) {
            vk == VK_CAPITAL || vk == VK_NUMLOCK || vk == VK_SCROLL || vk == VK_PAUSE;
 }
 
+struct HotkeyBinding {
+    int *vk = nullptr;
+    bool *ctrl = nullptr;
+    bool *shift = nullptr;
+    CaptureAltMode *alt_mode = nullptr;
+    int reset_vk = 0;
+    CaptureAltMode reset_alt_mode = CaptureAltMode::Off;
+    bool allow_clear = false;
+};
+
+bool apply_hotkey_binding(const HotkeyBinding &t, int vk, bool ctrl, bool shift, CaptureAltMode alt) {
+    const bool diff = (*t.vk != vk) || (*t.ctrl != ctrl) || (*t.shift != shift) || (*t.alt_mode != alt);
+    *t.vk = vk;
+    *t.ctrl = ctrl;
+    *t.shift = shift;
+    *t.alt_mode = alt;
+    return diff;
+}
+
+bool is_win_modifier_down(const ModifierState &mods) {
+    return mods.win || ImGui::IsKeyDown(ImGuiKey_LeftSuper) || ImGui::IsKeyDown(ImGuiKey_RightSuper);
+}
+
 bool draw_hotkey_button(
-    Settings &s,
+    const HotkeyBinding &target,
     reshade::api::effect_runtime *rt,
     float width,
     const char *widget_id) {
     bool changed = false;
     const int frame = ImGui::GetFrameCount();
     const ImGuiID id = ImGui::GetID(widget_id);
-    if (g_listening_id == id && frame > g_listen_frame + 1) {
+    if (g_listening_id == id && (frame > g_listen_frame + 1 || ImGui::GetIO().WantTextInput)) {
         clear_hotkey_listen_state();
         set_hotkey_listening(false);
     }
@@ -437,27 +477,20 @@ bool draw_hotkey_button(
     std::string text;
     if (is_listening) {
         const ModifierState live_mods = sample_hotkey_modifiers(rt);
-        const bool live_win =
-            live_mods.win ||
-            ImGui::IsKeyDown(ImGuiKey_LeftSuper) ||
-            ImGui::IsKeyDown(ImGuiKey_RightSuper);
-        const std::string live_prefix = (!live_win)
+        const std::string live_prefix = !is_win_modifier_down(live_mods)
             ? format_hotkey_modifiers(live_mods.ctrl, live_mods.shift, live_mods.alt_mode)
             : std::string();
         text = live_prefix.empty()
-            ? "Press a key or combo (Esc to cancel)"
+            ? (target.allow_clear ? "Press a key (Del clears, Esc cancels)" : "Press a key or combo (Esc to cancel)")
             : (live_prefix + "...");
     } else {
-        text = format_hotkey(s.capture_vk, s.capture_ctrl, s.capture_shift, s.capture_alt_mode);
+        text = format_hotkey(*target.vk, *target.ctrl, *target.shift, *target.alt_mode);
     }
     const std::string btn = text + widget_id;
 
-    const ImVec4 frame_bg = ImGui::GetStyleColorVec4(is_listening ? ImGuiCol_FrameBgActive : ImGuiCol_FrameBg);
-    const ImVec4 frame_hov = ImGui::GetStyleColorVec4(is_listening ? ImGuiCol_FrameBgActive : ImGuiCol_FrameBgHovered);
-    const ImVec4 frame_act = ImGui::GetStyleColorVec4(ImGuiCol_FrameBgActive);
-    ImGui::PushStyleColor(ImGuiCol_Button, frame_bg);
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, frame_hov);
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, frame_act);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(is_listening ? ImGuiCol_FrameBgActive : ImGuiCol_FrameBg));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(is_listening ? ImGuiCol_FrameBgActive : ImGuiCol_FrameBgHovered));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyleColorVec4(ImGuiCol_FrameBgActive));
     bool just_started = false;
     if (ImGui::Button(btn.c_str(), ImVec2(width, 0.0f))) {
         if (is_listening) {
@@ -468,21 +501,22 @@ bool draw_hotkey_button(
             just_started = true;
             g_listen_snap_was_down = raw_async_key_down(VK_SNAPSHOT);
             g_listen_ignore_snap_release = g_listen_snap_was_down;
-            g_win_key_blocked_note = false;
+            g_win_key_blocked_id = 0;
             set_hotkey_listening(true, static_cast<uint32_t>(frame));
         }
     }
     ImGui::PopStyleColor(3);
     if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-        s.capture_vk = VK_SNAPSHOT;
-        s.capture_ctrl = false;
-        s.capture_shift = false;
-        s.capture_alt_mode = CaptureAltMode::Right;
-        clear_hotkey_listen_state();
-        set_hotkey_listening(false);
-        notify_hotkey_rebound(raw_async_key_down(VK_SNAPSHOT));
-        invalidate_reshade_hotkey_cache();
-        return true;
+        const bool had_change = apply_hotkey_binding(target, target.reset_vk, false, false, target.reset_alt_mode);
+        if (g_listening_id == id) {
+            clear_hotkey_listen_state();
+            set_hotkey_listening(false);
+        }
+        if (had_change) {
+            notify_hotkey_rebound(target.reset_vk == VK_SNAPSHOT && raw_async_key_down(VK_SNAPSHOT));
+            invalidate_reshade_hotkey_cache();
+        }
+        return had_change;
     }
     if (g_listening_id == id) {
         g_listen_frame = frame;
@@ -498,48 +532,48 @@ bool draw_hotkey_button(
             g_listen_ignore_snap_release = false;
         }
 
-        int pressed_vk = 0;
         if (rt->is_key_pressed(VK_ESCAPE) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-            pressed_vk = VK_ESCAPE;
-        } else if ((snap_rising && is_runtime_window_foreground(rt)) ||
-                   rt->is_key_pressed(VK_SNAPSHOT) ||
-                   (!g_listen_ignore_snap_release && rt->is_key_released(VK_SNAPSHOT)) ||
-                   ImGui::IsKeyPressed(ImGuiKey_PrintScreen, false)) {
+            notify_hotkey_esc_canceled();
+            clear_hotkey_listen_state();
+            return false;
+        }
+        if (target.allow_clear &&
+            (rt->is_key_pressed(VK_DELETE) || ImGui::IsKeyPressed(ImGuiKey_Delete, false) ||
+             rt->is_key_pressed(VK_BACK) || ImGui::IsKeyPressed(ImGuiKey_Backspace, false))) {
+            const bool had_change = apply_hotkey_binding(target, 0, false, false, CaptureAltMode::Off);
+            notify_hotkey_rebound(false);
+            invalidate_reshade_hotkey_cache();
+            clear_hotkey_listen_state();
+            return had_change;
+        }
+
+        int pressed_vk = 0;
+        if ((snap_rising && is_runtime_window_foreground(rt)) ||
+            rt->is_key_pressed(VK_SNAPSHOT) ||
+            (!g_listen_ignore_snap_release && rt->is_key_released(VK_SNAPSHOT)) ||
+            ImGui::IsKeyPressed(ImGuiKey_PrintScreen, false)) {
             pressed_vk = VK_SNAPSHOT;
         } else {
             if (!snap_down && g_listen_ignore_snap_release && rt->is_key_released(VK_SNAPSHOT)) {
                 g_listen_ignore_snap_release = false;
             }
             for (int vk = 0x08; vk < 0xFF; ++vk) {
-                if (is_disallowed_hotkey_vk(vk) || !rt->is_key_pressed(vk)) {
-                    continue;
+                if (!is_disallowed_hotkey_vk(vk) && rt->is_key_pressed(vk)) {
+                    pressed_vk = vk;
+                    break;
                 }
-                pressed_vk = vk;
-                break;
             }
         }
         if (pressed_vk != 0) {
-            if (pressed_vk == VK_ESCAPE) {
-                notify_hotkey_esc_canceled();
-                clear_hotkey_listen_state();
+            const ModifierState mods = sample_hotkey_modifiers(rt);
+            if (is_win_modifier_down(mods)) {
+                g_win_key_blocked_id = id;
             } else {
-                const ModifierState mods = sample_hotkey_modifiers(rt);
-                const bool win_down =
-                    mods.win ||
-                    ImGui::IsKeyDown(ImGuiKey_LeftSuper) ||
-                    ImGui::IsKeyDown(ImGuiKey_RightSuper);
-                if (win_down) {
-                    g_win_key_blocked_note = true;
-                } else {
-                    s.capture_vk = pressed_vk;
-                    s.capture_ctrl = mods.ctrl;
-                    s.capture_shift = mods.shift;
-                    s.capture_alt_mode = mods.alt_mode;
-                    notify_hotkey_rebound(pressed_vk == VK_SNAPSHOT);
-                    invalidate_reshade_hotkey_cache();
-                    clear_hotkey_listen_state();
-                    changed = true;
-                }
+                apply_hotkey_binding(target, pressed_vk, mods.ctrl, mods.shift, mods.alt_mode);
+                notify_hotkey_rebound(pressed_vk == VK_SNAPSHOT);
+                invalidate_reshade_hotkey_cache();
+                clear_hotkey_listen_state();
+                changed = true;
             }
         }
     }
@@ -611,18 +645,12 @@ bool draw_segmented(
     const ImVec4 btn_raw = ImGui::GetStyleColorVec4(ImGuiCol_Button);
     const ImVec4 btn_hov_raw = ImGui::GetStyleColorVec4(ImGuiCol_ButtonHovered);
     const ImVec4 btn_act_raw = ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive);
-    ImVec4 sel_base = btn_raw;
-    ImVec4 sel_hov = btn_hov_raw;
-    ImVec4 sel_act = btn_act_raw;
+    ImVec4 sel_base = btn_raw, sel_hov = btn_hov_raw, sel_act = btn_act_raw;
     const float btn_chroma = std::max(btn_raw.x, std::max(btn_raw.y, btn_raw.z)) -
                              std::min(btn_raw.x, std::min(btn_raw.y, btn_raw.z));
     if (is_light_theme() && btn_chroma > 0.20f) {
-        auto lerp_opaque = [](const ImVec4 &a, const ImVec4 &b, float t) -> ImVec4 {
-            return ImVec4(
-                a.x + (b.x - a.x) * t,
-                a.y + (b.y - a.y) * t,
-                a.z + (b.z - a.z) * t,
-                1.0f);
+        auto lerp_opaque = [](const ImVec4 &a, const ImVec4 &b, float t) {
+            return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, 1.0f);
         };
         sel_base = lerp_opaque(btn_raw, btn_act_raw, 0.55f);
         sel_hov = lerp_opaque(btn_raw, btn_act_raw, 0.75f);
@@ -639,17 +667,10 @@ bool draw_segmented(
             ImGui::SameLine(0.0f, spacing);
         }
         const bool selected = (value == i);
-        if (selected) {
-            ImGui::PushStyleColor(ImGuiCol_Button, sel_base);
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, sel_hov);
-            ImGui::PushStyleColor(ImGuiCol_ButtonActive, sel_act);
-            ImGui::PushStyleColor(ImGuiCol_Text, sel_text);
-        } else {
-            ImGui::PushStyleColor(ImGuiCol_Button, frame_bg);
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, frame_hov);
-            ImGui::PushStyleColor(ImGuiCol_ButtonActive, frame_act);
-            ImGui::PushStyleColor(ImGuiCol_Text, unsel_text);
-        }
+        ImGui::PushStyleColor(ImGuiCol_Button, selected ? sel_base : frame_bg);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, selected ? sel_hov : frame_hov);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, selected ? sel_act : frame_act);
+        ImGui::PushStyleColor(ImGuiCol_Text, selected ? sel_text : unsel_text);
         char btn_id[96];
         std::snprintf(btn_id, sizeof(btn_id), "%s##%s_%d", items[i], id_prefix, i);
         if (ImGui::Button(btn_id, ImVec2(btn_w, 0.0f)) && !selected) {
@@ -673,41 +694,49 @@ bool draw_segmented(
     return changed;
 }
 
-bool draw_jxl_quality_selector(Settings &s) {
-    static constexpr const char *kJxlQualityItems[] = {"Lossless", "Balanced", "Compact"};
-    int q_idx = static_cast<int>(s.jxl_quality);
-    bool q_hovered = false;
-    const bool changed = draw_segmented("JXL Quality", q_idx, kJxlQualityItems, IM_ARRAYSIZE(kJxlQualityItems), "su_jxlq", &q_hovered);
+template <typename E, size_t N>
+bool draw_enum_segmented(
+    const char *label,
+    E &val,
+    const char *const (&items)[N],
+    const char *id_prefix,
+    const char *tip) {
+    int idx = std::clamp(static_cast<int>(val), 0, static_cast<int>(N) - 1);
+    bool hovered = false;
+    const bool changed = draw_segmented(label, idx, items, static_cast<int>(N), id_prefix, &hovered);
     if (changed) {
-        s.jxl_quality = static_cast<JxlQuality>(q_idx);
+        val = static_cast<E>(idx);
     }
-    tooltip("Lossless saves exact pixels.\n"
-            "Balanced (default) matches lossless by eye at a fraction of PNG size.\n"
-            "Compact saves the smallest files.", q_hovered);
+    tooltip(tip, hovered);
     return changed;
 }
 
+bool draw_jxl_quality_selector(Settings &s) {
+    static constexpr const char *kItems[] = {"Lossless", "Balanced", "Compact"};
+    return draw_enum_segmented(
+        "JXL Quality", s.jxl_quality, kItems, "su_jxlq",
+        "Lossless saves exact pixels.\n"
+        "Balanced (default) matches lossless by eye at a fraction of PNG size.\n"
+        "Compact saves the smallest files.");
+}
+
+bool draw_exr_compression_selector(Settings &s) {
+    static constexpr const char *kItems[] = {"PIZ", "ZIP", "PXR24"};
+    return draw_enum_segmented(
+        "Compression", s.exr_compression, kItems, "su_comp",
+        "PIZ (default) is lossless and suits detailed or grainy scenes.\n"
+        "ZIP is lossless and suits smooth gradients.\n"
+        "PXR24 keeps RGB lossless and saves the smallest files with Depth Map.");
+}
+
 void draw_el_zone_legend() {
-    struct Band {
-        const char *label;
-        float r, g, b;
-    };
+    struct Band { const char *label; float r, g, b; };
     static constexpr Band kBands[] = {
-        {"<-6", 0.00f, 0.00f, 0.00f},
-        {"-6",  0.26f, 0.05f, 0.45f},
-        {"-5",  0.48f, 0.14f, 0.72f},
-        {"-4",  0.05f, 0.22f, 0.75f},
-        {"-3",  0.05f, 0.65f, 0.90f},
-        {"-2",  0.08f, 0.50f, 0.18f},
-        {"-1",  0.38f, 0.80f, 0.25f},
-        {"0",   0.46f, 0.46f, 0.46f},
-        {"+1",  0.96f, 0.94f, 0.35f},
-        {"+2",  0.98f, 0.78f, 0.10f},
-        {"+3",  0.96f, 0.44f, 0.08f},
-        {"+4",  0.88f, 0.12f, 0.10f},
-        {"+5",  0.85f, 0.15f, 0.65f},
-        {"+6",  0.98f, 0.58f, 0.82f},
-        {">+6", 1.00f, 1.00f, 1.00f},
+        {"<-6", 0.00f, 0.00f, 0.00f}, {"-6", 0.26f, 0.05f, 0.45f}, {"-5", 0.48f, 0.14f, 0.72f},
+        {"-4",  0.05f, 0.22f, 0.75f}, {"-3", 0.05f, 0.65f, 0.90f}, {"-2", 0.08f, 0.50f, 0.18f},
+        {"-1",  0.38f, 0.80f, 0.25f}, {"0",  0.46f, 0.46f, 0.46f}, {"+1", 0.96f, 0.94f, 0.35f},
+        {"+2",  0.98f, 0.78f, 0.10f}, {"+3", 0.96f, 0.44f, 0.08f}, {"+4", 0.88f, 0.12f, 0.10f},
+        {"+5",  0.85f, 0.15f, 0.65f}, {"+6", 0.98f, 0.58f, 0.82f}, {">+6", 1.00f, 1.00f, 1.00f},
     };
     const float sc = ui_scale();
     const float swatch_sz = std::round(10.0f * sc);
@@ -787,13 +816,47 @@ void draw_banner(
     ImGui::Spacing();
 }
 
+std::string format_win32_error_utf8(int err_code) {
+    if (err_code == 0) {
+        return {};
+    }
+    wchar_t *msg_w = nullptr;
+    const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS;
+    const DWORD wlen = FormatMessageW(
+        flags, nullptr, static_cast<DWORD>(err_code), 0,
+        reinterpret_cast<LPWSTR>(&msg_w), 0, nullptr);
+    std::string out;
+    if (wlen > 0 && msg_w != nullptr) {
+        DWORD trimmed = wlen;
+        while (trimmed > 0 && (msg_w[trimmed - 1] == L'\r' || msg_w[trimmed - 1] == L'\n' || msg_w[trimmed - 1] == L' ')) {
+            --trimmed;
+        }
+        if (trimmed > 0) {
+            const int u8_len = WideCharToMultiByte(
+                CP_UTF8, 0, msg_w, static_cast<int>(trimmed), nullptr, 0, nullptr, nullptr);
+            if (u8_len > 0) {
+                out.resize(static_cast<size_t>(u8_len));
+                WideCharToMultiByte(
+                    CP_UTF8, 0, msg_w, static_cast<int>(trimmed), out.data(), u8_len, nullptr, nullptr);
+            }
+        }
+    }
+    if (msg_w != nullptr) {
+        LocalFree(msg_w);
+    }
+    if (out.empty()) {
+        out = "error " + std::to_string(err_code);
+    }
+    return out;
+}
+
 bool open_output_folder(const Settings &s, std::string &out_err) {
     out_err.clear();
     std::filesystem::path dir = resolve_output_dir(s);
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     if (ec) {
-        out_err = "Could not create folder: " + ec.message();
+        out_err = "Could not create folder: " + format_win32_error_utf8(ec.value());
         return false;
     }
     ec.clear();
@@ -802,13 +865,13 @@ bool open_output_folder(const Settings &s, std::string &out_err) {
     }
     ec.clear();
     if (!std::filesystem::is_directory(dir, ec)) {
-        out_err = "Output folder does not exist or is unreachable.";
+        out_err = "Output folder not found or unreachable.";
         return false;
     }
     const INT_PTR res = reinterpret_cast<INT_PTR>(
         ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
     if (res <= 32) {
-        out_err = "Failed to open Explorer for output folder.";
+        out_err = "Could not open output folder in File Explorer.";
         return false;
     }
     return true;
@@ -832,7 +895,7 @@ std::string build_diagnostics_text(
     const ViewfinderTelemetry &vf = fc.vf;
     const HookTelemetry &hk = fc.hk;
     const CaptureTelemetry &cap = fc.cap;
-    const SwapchainUpgradeState upg = get_swapchain_upgrade_state_for_runtime(fc.runtime);
+    const SwapchainUpgradeState &upg = fc.upg;
 
     const double scratch_mb = static_cast<double>(vf.scratch_vram_bytes) / (1024.0 * 1024.0);
     const double staging_mb = static_cast<double>(cap.staging_vram_bytes) / (1024.0 * 1024.0);
@@ -842,30 +905,20 @@ std::string build_diagnostics_text(
     std::string out;
     out.reserve(1536);
     append_line(out, "Screenshots Unchained v%s | ReShade %u.%u.%u (API v%d)",
-                SU_VERSION_STR,
-                hk.reshade_ver_major, hk.reshade_ver_minor, hk.reshade_ver_patch,
-                RESHADE_API_VERSION);
+                SU_VERSION_STR, hk.reshade_ver_major, hk.reshade_ver_minor, hk.reshade_ver_patch, RESHADE_API_VERSION);
     append_line(out, "OS: Windows %u.%u.%u.%u | GPUVendor: %s (0x%04X) | HybridOptimus: %s | Adapters: %u | Monitors: %u",
                 hk.os_major, hk.os_minor, hk.os_build, hk.os_ubr,
-                hk.gpu_vendor_label ? hk.gpu_vendor_label : "Unknown",
-                hk.gpu_vendor_id,
-                hk.hybrid_optimus ? "Yes" : "No",
-                hk.adapter_count, hk.monitor_count);
+                hk.gpu_vendor_label ? hk.gpu_vendor_label : "Unknown", hk.gpu_vendor_id,
+                hk.hybrid_optimus ? "Yes" : "No", hk.adapter_count, hk.monitor_count);
     append_line(out, "API: %s | Res: %ux%u | BackBuffer: %s (raw=%s, samples=%u, usage=0x%X) | CS: %s (raw=%s) | Stage: %s",
-                api_label(fc.api), vf.width, vf.height,
-                format_label(vf.back_format), format_label(vf.back_raw_format),
-                vf.back_samples, vf.back_usage,
-                cs_label(vf.reshade_cs), cs_label(vf.swapchain_raw_cs),
-                fc.stage_tag);
+                api_label(fc.api), vf.width, vf.height, format_label(vf.back_format), format_label(vf.back_raw_format),
+                vf.back_samples, vf.back_usage, cs_label(vf.reshade_cs), cs_label(vf.swapchain_raw_cs), fc.stage_tag);
     append_line(out, "Swapchain: Buffers=%u SwapEffect=%u Flags=0x%X Samples=%u Windowed=%s | Devices: init=%u destroy=%u",
                 hk.sc_buffer_count, hk.sc_swap_effect, hk.sc_flags, hk.sc_sample_count,
-                hk.sc_windowed ? "Yes" : "No",
-                hk.device_init_count, hk.device_destroy_count);
+                hk.sc_windowed ? "Yes" : "No", hk.device_init_count, hk.device_destroy_count);
     append_line(out, "EarlyLoad: %s (OptOut=%s, AutoReg=%s) | NativeHDR: %s | Monitor: %.0f nits (%u-bit)",
-                hk.loaded_from_dllmain ? "Active" : "Off",
-                s.early_load_opt_out ? "Yes" : "No",
-                is_early_load_auto_configured() ? "Yes" : "No",
-                hk.native_hdr_display ? "Yes" : "No",
+                hk.loaded_from_dllmain ? "Active" : "Off", s.early_load_opt_out ? "Yes" : "No",
+                is_early_load_auto_configured() ? "Yes" : "No", hk.native_hdr_display ? "Yes" : "No",
                 peak, hk.real_display_bpc);
     append_line(out, "Signal: %s | WindowsOutput: %s | NVAPI: %s (Avail=%s)",
                 hk.game_color_space == -1 ? cs_label(vf.reshade_cs) : dxgi_color_space_label(hk.game_color_space),
@@ -876,83 +929,62 @@ std::string build_diagnostics_text(
         : (hk.emulate_fullscreen_flip_guarded ? "Windowed(FlipGuard)" :
            (hk.emulate_fullscreen_loop_blocked ? "Native(LoopGuard)" : "Native"));
     append_line(out, "Hooks: %s (DcSet=%s) | FrameGen: %s | Fullscreen: %s | LastMhError: %d",
-                hooks_str.c_str(), hk.dc_set_hooked ? "Yes" : "No",
-                fg.c_str(),
-                fs_diag_label,
-                hk.last_mh_error);
+                hooks_str.c_str(), hk.dc_set_hooked ? "Yes" : "No", fg.c_str(), fs_diag_label, hk.last_mh_error);
     append_line(out, "Queries: DXGI=%u Optimus=%u DCv1=%u DCv2=%u DCSetBlocked=%u | SetCS: calls=%u fail=%u lastHR=0x%08X",
-                hk.getdesc1_calls, hk.optimus_output_fallbacks,
-                hk.dc_v1_calls, hk.dc_v2_calls, hk.dc_set_blocked,
-                hk.set_cs_calls, hk.set_cs_failures,
-                static_cast<uint32_t>(hk.last_set_cs_hr));
+                hk.getdesc1_calls, hk.optimus_output_fallbacks, hk.dc_v1_calls, hk.dc_v2_calls, hk.dc_set_blocked,
+                hk.set_cs_calls, hk.set_cs_failures, static_cast<uint32_t>(hk.last_set_cs_hr));
     append_line(out, "SwapUpgrade: Upgraded=%s (sRGB_RTV=%s, OrigFmt=%s, Skip=%s, Rewrites: RTV=%u SRV=%u, Resizes=%u) | Setting=%s",
-                upg.upgraded ? "Yes" : "No",
-                upg.srgb_rtv_seen ? "Yes" : "No",
-                format_label(upg.original_format),
-                swapchain_skip_reason_label(upg.skip_reason),
-                upg.rtv_rewrites, upg.srv_rewrites, upg.resize_count,
+                upg.upgraded ? "Yes" : "No", upg.srgb_rtv_seen ? "Yes" : "No", format_label(upg.original_format),
+                swapchain_skip_reason_label(upg.skip_reason), upg.rtv_rewrites, upg.srv_rewrites, upg.resize_count,
                 swapchain_upgrade_label(s.swapchain_upgrade));
     append_line(out, "Viewfinder: Shader=%s Exec=%s InitErr=%s BlueNoise=%s RTVs=%u Reinits=%u OverlayPatch=%d",
-                viewfinder_shader_path_label(vf.active_shader_path),
-                viewfinder_exec_path_label(vf.exec_hook_path),
-                viewfinder_init_error_label(vf.gpu_init_error),
-                vf.blue_noise_loaded ? "Yes" : "No",
+                viewfinder_shader_path_label(vf.active_shader_path), viewfinder_exec_path_label(vf.exec_hook_path),
+                viewfinder_init_error_label(vf.gpu_init_error), vf.blue_noise_loaded ? "Yes" : "No",
                 vf.cached_rtv_count, vf.gpu_reinit_count, vf.overlay_patch_mode);
-    append_line(out, "ToneMap: Mode=%s Curve=%s EV=%.2f White=%.0f Peak=%.0f Bypass=%s",
-                viewfinder_mode_label(s.viewfinder_mode),
-                tone_curve_label(s.tone_curve),
+    const char *preview_suffix = (hk.native_hdr_display && fc.is_hdr)
+        ? ((vf.native_hdr_preview && vf.active) ? " Preview=On" : " Preview=Off")
+        : "";
+    append_line(out, "ToneMap: Mode=%s Curve=%s EV=%.2f White=%.0f Peak=%.0f Bypass=%s%s",
+                viewfinder_mode_label(s.viewfinder_mode), tone_curve_label(s.tone_curve),
                 s.exposure_ev, s.paper_white_nits, s.reported_peak_nits,
-                s.debug_bypass_viewfinder ? "On" : "Off");
-    append_line(out, "Format: HDR=%s SDR=%s Copy=%s(auto=%s, depth=%s) JxlQ=%s Exr=%s/%s Depth=%s",
-                export_format_label(s.export_format),
-                export_format_label(s.sdr_export_format),
-                sdr_copy_format_label(s.sdr_copy_format),
+                s.debug_bypass_viewfinder ? "On" : "Off", preview_suffix);
+    const ExportFormat eff_fmt = resolve_effective_export_format(s, fc.is_hdr, vf.back_format);
+    append_line(out, "Format: HDR=%s SDR=%s Active=%s Copy=%s(auto=%s, depth=%s) JxlQ=%s Exr=%s/%s Depth=%s",
+                export_format_label(s.export_format), export_format_label(s.sdr_export_format),
+                export_format_label(eff_fmt), sdr_copy_format_label(s.sdr_copy_format),
                 s.sdr_copy_auto ? "Yes" : "No",
                 sdr_copy_depth_label(resolve_effective_sdr_copy_depth(s, fc.eff_sdr_copy)),
-                jxl_quality_label(s.jxl_quality),
-                exr_compression_label(s.exr_compression),
-                exr_primaries_label(s.exr_primaries),
-                s.include_depth ? "On" : "Off");
+                jxl_quality_label(s.jxl_quality), exr_compression_label(s.exr_compression),
+                exr_primaries_label(s.exr_primaries), s.include_depth ? "On" : "Off");
     append_line(out, "Config: OutputDirMode=%s | SyncReShadeKey=%s | VRAM: vf=%.1fMB staging=%.1fMB inFlight=%u queued=%u",
-                output_dir_mode_label(classify_output_dir_mode(s)),
-                s.sync_reshade_screenshot ? "On" : "Off",
+                output_dir_mode_label(classify_output_dir_mode(s)), s.sync_reshade_screenshot ? "On" : "Off",
                 scratch_mb, staging_mb, cap.in_flight_slots, cap.queue_depth);
     char depth_z_buf[48];
-    if (cap.last_wrote_depth_z) {
-        std::snprintf(depth_z_buf, sizeof(depth_z_buf), "Yes");
-    } else if (cap.last_depth_status == DepthCaptureStatus::Off) {
-        std::snprintf(depth_z_buf, sizeof(depth_z_buf), "Off");
+    if (cap.last_wrote_depth_z || cap.last_depth_status == DepthCaptureStatus::Off) {
+        std::snprintf(depth_z_buf, sizeof(depth_z_buf), "%s", cap.last_wrote_depth_z ? "Yes" : "Off");
     } else {
-        std::snprintf(depth_z_buf, sizeof(depth_z_buf), "No(%s)",
-                      depth_capture_status_label(cap.last_depth_status));
+        std::snprintf(depth_z_buf, sizeof(depth_z_buf), "No(%s)", depth_capture_status_label(cap.last_depth_status));
     }
     append_line(out, "LastCapture: Outcome=%s Stage=%s OsErr=%u Res=%ux%u DxgiFmt=%u Msaa=%s Fence=%s Depth=%s Encode=%.1fms Bytes=%llu Totals(ok=%u fail=%u drop=%u)",
-                capture_outcome_label(cap.last_outcome),
-                capture_error_stage_label(cap.last_error_stage),
-                cap.last_os_error,
-                cap.last_width, cap.last_height, cap.last_dxgi_format,
-                cap.last_used_msaa_resolve ? "Yes" : "No",
-                cap.last_used_fence ? "Yes" : "No",
-                depth_z_buf,
-                cap.last_encode_ms,
-                static_cast<unsigned long long>(cap.last_primary_bytes),
+                capture_outcome_label(cap.last_outcome), capture_error_stage_label(cap.last_error_stage),
+                cap.last_os_error, cap.last_width, cap.last_height, cap.last_dxgi_format,
+                cap.last_used_msaa_resolve ? "Yes" : "No", cap.last_used_fence ? "Yes" : "No",
+                depth_z_buf, cap.last_encode_ms, static_cast<unsigned long long>(cap.last_primary_bytes),
                 cap.captures_ok, cap.captures_failed, cap.captures_dropped);
     return out;
 }
 
 void draw_status_and_banners(UiFrameContext &fc) {
+    char ev_suffix[40] = {};
     if (fc.uses_tonemap && std::fabs(fc.s.exposure_ev) >= 0.01f) {
         char ev_buf[32];
         const int thirds = static_cast<int>(std::clamp(std::lround(fc.s.exposure_ev * 3.0f), -12L, 12L));
         format_ev_thirds(thirds, ev_buf, sizeof(ev_buf));
-        ImGui::TextWrapped("%s  |  %ux%u  |  %s  |  %s  |  %s",
-                           cs_label(fc.vf.reshade_cs), fc.vf.width, fc.vf.height,
-                           format_label(fc.vf.back_format), fc.stage_tag, ev_buf);
-    } else {
-        ImGui::TextWrapped("%s  |  %ux%u  |  %s  |  %s",
-                           cs_label(fc.vf.reshade_cs), fc.vf.width, fc.vf.height,
-                           format_label(fc.vf.back_format), fc.stage_tag);
+        std::snprintf(ev_suffix, sizeof(ev_suffix), "  |  %s", ev_buf);
     }
+    ImGui::TextWrapped("%s  |  %ux%u  |  %s  |  %s%s",
+                       cs_label(fc.vf.reshade_cs), fc.vf.width, fc.vf.height,
+                       format_label(fc.vf.back_format), fc.stage_tag, ev_suffix);
 
     const std::string status = get_last_capture_status();
     const size_t queue_cnt = fc.cap.queue_depth;
@@ -965,7 +997,7 @@ void draw_status_and_banners(UiFrameContext &fc) {
     if (fc.s.debug_bypass_viewfinder) {
         bool restore_vf = false;
         draw_banner(true, "bypass",
-                    "Viewfinder bypass is active. The screen shows the raw signal.",
+                    "Viewfinder bypass is on. Screen shows the raw signal.",
                     "Restore##su_dis_bypass", &restore_vf);
         if (restore_vf) {
             fc.s.debug_bypass_viewfinder = false;
@@ -980,7 +1012,12 @@ void draw_status_and_banners(UiFrameContext &fc) {
                       api_label(fc.api));
         draw_banner(false, "api", api_msg);
     } else if (fc.is_d3d11_or_12 && !fc.hk.loaded_from_dllmain && !fc.is_hdr) {
-        const bool upgrade_pending = fc.is_d3d11 && fc.s.swapchain_upgrade != SwapchainUpgradeMode::Off;
+        const bool upgrade_pending =
+            fc.is_d3d11 &&
+            fc.s.swapchain_upgrade != SwapchainUpgradeMode::Off &&
+            !fc.vf.swapchain_upgraded &&
+            !fc.is_high_bit &&
+            !is_swapchain_upgrade_skipped(fc.upg);
         if (is_early_load_auto_configured()) {
             draw_banner(false, "early_ok",
                         upgrade_pending
@@ -1004,9 +1041,7 @@ void draw_status_and_banners(UiFrameContext &fc) {
                 }
             }
             if (!fc.inst->early_load_error.empty()) {
-                ImGui::PushStyleColor(ImGuiCol_Text, error_text_color());
-                ImGui::TextWrapped("%s", fc.inst->early_load_error.c_str());
-                ImGui::PopStyleColor();
+                text_colored_wrapped(error_text_color(), fc.inst->early_load_error.c_str());
             }
         }
     }
@@ -1019,7 +1054,11 @@ void draw_capture_section(UiFrameContext &fc) {
     ImGui::Spacing();
 
     fc.item_w = ImGui::CalcItemWidth();
-    fc.changed |= draw_hotkey_button(fc.s, fc.runtime, fc.item_w, "##su_hk");
+    const ImGuiID cap_hk_id = ImGui::GetID("##su_hk");
+    const HotkeyBinding cap_binding{
+        &fc.s.capture_vk, &fc.s.capture_ctrl, &fc.s.capture_shift, &fc.s.capture_alt_mode,
+        VK_SNAPSHOT, CaptureAltMode::Right, false};
+    fc.changed |= draw_hotkey_button(cap_binding, fc.runtime, fc.item_w, "##su_hk");
     bool hk_hovered = ImGui::IsItemHovered();
     ImGui::SameLine();
     ImGui::TextUnformatted("Shortcut");
@@ -1027,14 +1066,14 @@ void draw_capture_section(UiFrameContext &fc) {
     tooltip("Click, then press a key with optional Ctrl, Shift or Alt.\n"
             "Press Esc to cancel or right-click to reset.", hk_hovered);
 
-    if (g_listening_id != 0 && g_win_key_blocked_note) {
-        text_disabled_wrapped("Windows-key shortcuts (such as Win + Shift + S) are reserved by the OS. Press another key, Esc to cancel or right-click to reset.");
+    if (g_listening_id == cap_hk_id && g_win_key_blocked_id == cap_hk_id) {
+        text_disabled_wrapped("Windows-key shortcuts are reserved by Windows. Press another key, Esc to cancel or right-click to reset.");
     }
     if (hotkey_conflicts_with_reshade_overlay(fc.runtime, fc.s)) {
-        text_disabled_wrapped("Matches ReShade's Overlay key and will also toggle the overlay.");
+        text_disabled_wrapped("Matches ReShade's Overlay key and also toggles the overlay.");
     }
     if (hotkey_matches_reshade_screenshot(fc.runtime, fc.s)) {
-        text_disabled_wrapped("Matches ReShade's Screenshot key and will save both screenshots.");
+        text_disabled_wrapped("Matches ReShade's Screenshot key and saves both screenshots.");
     } else if (fc.s.capture_vk == VK_SNAPSHOT && !fc.s.capture_ctrl && !fc.s.capture_shift &&
                fc.s.capture_alt_mode == CaptureAltMode::Off) {
         text_disabled_wrapped("Print Screen alone may trigger Windows Snipping Tool.");
@@ -1052,26 +1091,15 @@ void draw_format_section(UiFrameContext &fc) {
             "PNG (16-bit HDR PQ)",
             jxl_hdr_10bit ? "JXL (10-bit HDR PQ)" : "JXL (16-bit HDR PQ)",
             "OpenEXR (16-bit HDR Linear)",
-            "PNG (8-bit SDR)",
-            "PNG (16-bit SDR)",
-            "JXL (8-bit SDR)",
-            "JXL (12-bit SDR)",
+            "PNG (8-bit SDR)", "PNG (16-bit SDR)", "JXL (8-bit SDR)", "JXL (12-bit SDR)",
         };
         static constexpr ExportFormat kExportMap[] = {
-            ExportFormat::PngHdr16,
-            ExportFormat::JxlHdr,
-            ExportFormat::ExrHdr16,
-            ExportFormat::PngSdr8,
-            ExportFormat::PngSdr16,
-            ExportFormat::JxlSdr8,
-            ExportFormat::JxlSdr12,
+            ExportFormat::PngHdr16, ExportFormat::JxlHdr, ExportFormat::ExrHdr16,
+            ExportFormat::PngSdr8, ExportFormat::PngSdr16, ExportFormat::JxlSdr8, ExportFormat::JxlSdr12,
         };
         int fmt_idx = 0;
         for (int i = 0; i < IM_ARRAYSIZE(kExportMap); ++i) {
-            if (kExportMap[i] == s.export_format) {
-                fmt_idx = i;
-                break;
-            }
+            if (kExportMap[i] == s.export_format) { fmt_idx = i; break; }
         }
         if (ImGui::Combo("Format", &fmt_idx, export_items, IM_ARRAYSIZE(export_items))) {
             s.export_format = kExportMap[fmt_idx];
@@ -1080,19 +1108,10 @@ void draw_format_section(UiFrameContext &fc) {
         tooltip("PNG (default) saves lossless HDR PQ or SDR with broad app support.\n"
                 "JXL matches 16-bit PNG quality at a fraction of the file size.\n"
                 "JXL uses 10-bit for HDR10, 16-bit for scRGB and 12-bit for SDR.\n"
-                "OpenEXR saves linear FP16 scene color for external grading.");
+                "OpenEXR saves linear FP16 HDR for external grading.");
 
         if (s.export_format == ExportFormat::ExrHdr16) {
-            static constexpr const char *kCompItems[] = {"PIZ", "ZIP", "PXR24"};
-            int comp_idx = std::clamp(static_cast<int>(s.exr_compression), 0, 2);
-            bool hovered = false;
-            if (draw_segmented("Compression", comp_idx, kCompItems, IM_ARRAYSIZE(kCompItems), "su_comp", &hovered)) {
-                s.exr_compression = static_cast<ExrCompression>(comp_idx);
-                fc.changed = true;
-            }
-            tooltip("PIZ (default) is lossless and best for noisy or textured scenes.\n"
-                    "ZIP is lossless and suits smooth gradients.\n"
-                    "PXR24 keeps RGB lossless and saves the smallest files with Depth Map.", hovered);
+            fc.changed |= draw_exr_compression_selector(s);
         }
 
         if (is_hdr_export_format(s.export_format)) {
@@ -1112,28 +1131,20 @@ void draw_format_section(UiFrameContext &fc) {
                   "PNG has broad app support, while JXL saves smaller files.", sdr_hovered);
 
             if (fc.eff_sdr_copy != SdrCopyFormat::Off) {
-                const SdrCopyDepth eff_dep = resolve_effective_sdr_copy_depth(s, fc.eff_sdr_copy);
-                int dep_idx = (eff_dep == SdrCopyDepth::Bits8) ? 0 : 1;
-                if (fc.eff_sdr_copy == SdrCopyFormat::Jxl) {
-                    static constexpr const char *kSdrDepthJxlItems[] = {"8-bit", "12-bit"};
-                    bool dep_hovered = false;
-                    if (draw_segmented("SDR Bit Depth", dep_idx, kSdrDepthJxlItems, IM_ARRAYSIZE(kSdrDepthJxlItems), "su_sdrdep_jxl", &dep_hovered)) {
-                        s.sdr_copy_depth = (dep_idx == 0) ? SdrCopyDepth::Bits8 : SdrCopyDepth::Bits12;
-                        fc.changed = true;
-                    }
-                    tooltip("8-bit (default) saves smaller files and dithers to prevent banding.\n"
-                            "12-bit keeps HDR-to-sRGB shadow precision, matching 16-bit PNG.", dep_hovered);
-                } else {
-                    static constexpr const char *kSdrDepthItems[] = {"8-bit", "16-bit"};
-                    bool dep_hovered = false;
-                    if (draw_segmented("SDR Bit Depth", dep_idx, kSdrDepthItems, IM_ARRAYSIZE(kSdrDepthItems), "su_sdrdep", &dep_hovered)) {
-                        s.sdr_copy_depth = (dep_idx == 0) ? SdrCopyDepth::Bits8 : SdrCopyDepth::Bits16;
-                        fc.changed = true;
-                    }
-                    tooltip("8-bit (default) saves smaller files and dithers to prevent banding.\n"
-                            "16-bit keeps tone-mapped precision, matching 12-bit JXL.\n"
-                            "PNG uses 16-bit because it supports only 8-bit and 16-bit containers.", dep_hovered);
+                const bool copy_jxl = (fc.eff_sdr_copy == SdrCopyFormat::Jxl);
+                const char *const dep_items[2] = {"8-bit", copy_jxl ? "12-bit" : "16-bit"};
+                int dep_idx = (resolve_effective_sdr_copy_depth(s, fc.eff_sdr_copy) == SdrCopyDepth::Bits8) ? 0 : 1;
+                bool dep_hovered = false;
+                if (draw_segmented("SDR Bit Depth", dep_idx, dep_items, 2, copy_jxl ? "su_sdrdep_jxl" : "su_sdrdep", &dep_hovered)) {
+                    s.sdr_copy_depth = (dep_idx == 0) ? SdrCopyDepth::Bits8 : (copy_jxl ? SdrCopyDepth::Bits12 : SdrCopyDepth::Bits16);
+                    fc.changed = true;
                 }
+                tooltip(copy_jxl
+                    ? "8-bit (default) saves smaller files and applies blue-noise dithering.\n"
+                      "12-bit keeps HDR-to-sRGB shadow precision, matching 16-bit PNG."
+                    : "8-bit (default) saves smaller files and applies blue-noise dithering.\n"
+                      "16-bit keeps tone-mapped precision, matching 12-bit JXL.\n"
+                      "PNG uses 16-bit because it supports only 8-bit and 16-bit containers.", dep_hovered);
             }
         }
 
@@ -1146,84 +1157,87 @@ void draw_format_section(UiFrameContext &fc) {
             fc.changed |= draw_jxl_quality_selector(s);
         }
     } else {
-        const ExportFormat base_sdr = is_sdr_export_format(s.sdr_export_format) ? s.sdr_export_format : ExportFormat::PngSdr16;
-        bool sdr_is_jxl = (base_sdr == ExportFormat::JxlSdr8 ||
-                           base_sdr == ExportFormat::JxlSdr12);
-        bool sdr_is_high = (base_sdr == ExportFormat::PngSdr16 ||
-                            base_sdr == ExportFormat::JxlSdr12);
+        const ExportFormat base_sdr = is_valid_sdr_export_format(s.sdr_export_format)
+            ? s.sdr_export_format
+            : ExportFormat::PngSdr16;
+        bool sdr_is_exr = (base_sdr == ExportFormat::ExrHdr16);
+        bool sdr_is_jxl = (base_sdr == ExportFormat::JxlSdr8 || base_sdr == ExportFormat::JxlSdr12);
+        if (!sdr_is_exr) {
+            g_sdr_last_high_bit = (base_sdr == ExportFormat::PngSdr16 || base_sdr == ExportFormat::JxlSdr12);
+        }
+        const bool sdr_is_high = g_sdr_last_high_bit;
 
-        static constexpr const char *kSdrFmtItems[] = {"PNG", "JXL"};
-        int fmt_sel = sdr_is_jxl ? 1 : 0;
+        static constexpr const char *kSdrFmtItems[] = {"PNG", "JXL", "OpenEXR"};
+        int fmt_sel = sdr_is_exr ? 2 : (sdr_is_jxl ? 1 : 0);
         bool fmt_hovered = false;
         if (draw_segmented("Format", fmt_sel, kSdrFmtItems, IM_ARRAYSIZE(kSdrFmtItems), "su_sdrfmt", &fmt_hovered)) {
+            sdr_is_exr = (fmt_sel == 2);
             sdr_is_jxl = (fmt_sel == 1);
-            s.sdr_export_format = sdr_is_jxl
-                ? (sdr_is_high ? ExportFormat::JxlSdr12 : ExportFormat::JxlSdr8)
-                : (sdr_is_high ? ExportFormat::PngSdr16 : ExportFormat::PngSdr8);
+            s.sdr_export_format = sdr_is_exr
+                ? ExportFormat::ExrHdr16
+                : (sdr_is_jxl
+                       ? (sdr_is_high ? ExportFormat::JxlSdr12 : ExportFormat::JxlSdr8)
+                       : (sdr_is_high ? ExportFormat::PngSdr16 : ExportFormat::PngSdr8));
             fc.changed = true;
         }
         tooltip("PNG (default) saves lossless files with broad app support.\n"
-                "JXL saves smaller files with 10-bit or 12-bit depth and quality tiers.", fmt_hovered);
+                "JXL matches PNG quality at a fraction of the file size.\n"
+                "OpenEXR saves linearized FP16 for compositing and grading, with embedded Z depth.", fmt_hovered);
 
-        if (fc.is_high_bit) {
-            const bool fp16_src = (fc.vf.back_format == reshade::api::format::r16g16b16a16_float);
-            const bool jxl_12bit_sdr = fp16_src || (fc.vf.swapchain_upgraded && fc.vf.upgraded_srgb_rtv);
-            if (sdr_is_jxl && jxl_12bit_sdr) {
-                static constexpr const char *kDepthJxl12[] = {"8-bit", "12-bit"};
+        if (sdr_is_exr) {
+            fc.changed |= draw_exr_compression_selector(s);
+        } else {
+            if (fc.is_high_bit) {
+                const bool fp16_src = (fc.vf.back_format == reshade::api::format::r16g16b16a16_float);
+                const bool jxl_12bit_sdr = fp16_src || (fc.vf.swapchain_upgraded && fc.vf.upgraded_srgb_rtv);
+                const char *const items[2] = {"8-bit", sdr_is_jxl ? (jxl_12bit_sdr ? "12-bit" : "10-bit") : "16-bit"};
+                const char *id_pfx = sdr_is_jxl ? (jxl_12bit_sdr ? "su_sdrbit_jxl" : "su_sdrbit10") : "su_sdrbit";
                 int dep_sel = sdr_is_high ? 1 : 0;
                 bool dep_hovered = false;
-                if (draw_segmented("Bit Depth", dep_sel, kDepthJxl12, IM_ARRAYSIZE(kDepthJxl12), "su_sdrbit_jxl", &dep_hovered)) {
-                    s.sdr_export_format = (dep_sel == 1) ? ExportFormat::JxlSdr12 : ExportFormat::JxlSdr8;
+                if (draw_segmented("Bit Depth", dep_sel, items, 2, id_pfx, &dep_hovered)) {
+                    s.sdr_export_format = sdr_is_jxl
+                        ? ((dep_sel == 1) ? ExportFormat::JxlSdr12 : ExportFormat::JxlSdr8)
+                        : ((dep_sel == 1) ? ExportFormat::PngSdr16 : ExportFormat::PngSdr8);
+                    g_sdr_last_high_bit = (dep_sel == 1);
                     fc.changed = true;
                 }
-                tooltip("8-bit saves smaller files and dithers to prevent banding.\n"
-                        "12-bit (default) keeps swapchain precision, matching 16-bit PNG.", dep_hovered);
-            } else if (sdr_is_jxl) {
-                static constexpr const char *kDepthJxl10[] = {"8-bit", "10-bit"};
-                int dep_sel = sdr_is_high ? 1 : 0;
+                const char *dep_tip = sdr_is_jxl
+                    ? (jxl_12bit_sdr
+                           ? "8-bit saves smaller files and applies blue-noise dithering.\n"
+                             "12-bit (default) keeps swapchain precision, matching 16-bit PNG."
+                           : "8-bit saves smaller files and applies blue-noise dithering.\n"
+                             "10-bit (default) keeps exact 10-bit swapchain values in smaller files.")
+                    : (jxl_12bit_sdr
+                           ? "8-bit saves smaller files and applies blue-noise dithering.\n"
+                             "16-bit (default) keeps swapchain precision, matching 12-bit JXL.\n"
+                             "PNG uses 16-bit because it supports only 8-bit and 16-bit containers."
+                           : "8-bit saves smaller files and applies blue-noise dithering.\n"
+                             "16-bit (default) keeps exact 10-bit values, matching 10-bit JXL.\n"
+                             "PNG uses 16-bit because it supports only 8-bit and 16-bit containers.");
+                tooltip(dep_tip, dep_hovered);
+            } else if (fc.vf.back_format != reshade::api::format::unknown) {
+                static constexpr const char *kDepth8Only[] = {"8-bit"};
+                int dep_sel = 0;
                 bool dep_hovered = false;
-                if (draw_segmented("Bit Depth", dep_sel, kDepthJxl10, IM_ARRAYSIZE(kDepthJxl10), "su_sdrbit10", &dep_hovered)) {
-                    s.sdr_export_format = (dep_sel == 1) ? ExportFormat::JxlSdr12 : ExportFormat::JxlSdr8;
-                    fc.changed = true;
-                }
-                tooltip("8-bit saves smaller files and dithers to prevent banding.\n"
-                        "10-bit (default) keeps exact 10-bit swapchain values in smaller files.", dep_hovered);
-            } else {
-                static constexpr const char *kDepthPng[] = {"8-bit", "16-bit"};
-                int dep_sel = sdr_is_high ? 1 : 0;
-                bool dep_hovered = false;
-                if (draw_segmented("Bit Depth", dep_sel, kDepthPng, IM_ARRAYSIZE(kDepthPng), "su_sdrbit", &dep_hovered)) {
-                    s.sdr_export_format = (dep_sel == 1) ? ExportFormat::PngSdr16 : ExportFormat::PngSdr8;
-                    fc.changed = true;
-                }
-                if (jxl_12bit_sdr) {
-                    tooltip("8-bit saves smaller files and dithers to prevent banding.\n"
-                            "16-bit (default) keeps swapchain precision, matching 12-bit JXL.\n"
-                            "PNG uses 16-bit because it supports only 8-bit and 16-bit containers.", dep_hovered);
-                } else {
-                    tooltip("8-bit saves smaller files and dithers to prevent banding.\n"
-                            "16-bit (default) keeps exact 10-bit values, matching 10-bit JXL.\n"
-                            "PNG uses 16-bit because it supports only 8-bit and 16-bit containers.", dep_hovered);
-                }
+                ImGui::BeginDisabled(true);
+                draw_segmented("Bit Depth", dep_sel, kDepth8Only, 1, "su_sdrbit8", &dep_hovered);
+                ImGui::EndDisabled();
+                const bool upgrade_needs_restart =
+                    fc.is_d3d11 &&
+                    s.swapchain_upgrade != SwapchainUpgradeMode::Off &&
+                    !is_swapchain_upgrade_skipped(fc.upg);
+                tooltip(
+                    upgrade_needs_restart
+                        ? "The game outputs an 8-bit back buffer, so captures save at 8-bit.\n"
+                          "Restart the game to activate 10-bit or FP16 swapchain upgrade."
+                        : "The game outputs an 8-bit back buffer, so captures save at 8-bit.\n"
+                          "Higher bit depths add no precision on 8-bit sources.",
+                    dep_hovered);
             }
-        } else if (fc.vf.back_format != reshade::api::format::unknown) {
-            static constexpr const char *kDepth8Only[] = {"8-bit"};
-            int dep_sel = 0;
-            bool dep_hovered = false;
-            ImGui::BeginDisabled(true);
-            draw_segmented("Bit Depth", dep_sel, kDepth8Only, 1, "su_sdrbit8", &dep_hovered);
-            ImGui::EndDisabled();
-            tooltip(
-                (fc.is_d3d11 && s.swapchain_upgrade != SwapchainUpgradeMode::Off)
-                    ? "The game outputs an 8-bit back buffer, so captures save at 8-bit.\n"
-                      "Restart the game to activate 10-bit or FP16 swapchain upgrade."
-                    : "The game outputs an 8-bit back buffer, so captures save at 8-bit.\n"
-                      "Higher bit depths add no extra precision on 8-bit sources.",
-                dep_hovered);
-        }
 
-        if (sdr_is_jxl) {
-            fc.changed |= draw_jxl_quality_selector(s);
+            if (sdr_is_jxl) {
+                fc.changed |= draw_jxl_quality_selector(s);
+            }
         }
     }
 
@@ -1232,6 +1246,7 @@ void draw_format_section(UiFrameContext &fc) {
     ImGui::BeginDisabled(!depth_api_ok);
     if (ImGui::Checkbox("Depth Map", &depth_ui) && depth_api_ok) {
         s.include_depth = depth_ui;
+        g_depth_probe_cache.valid = false;
         fc.changed = true;
     }
     ImGui::EndDisabled();
@@ -1240,28 +1255,53 @@ void draw_format_section(UiFrameContext &fc) {
           "Embeds float Z in OpenEXR or saves a 16-bit *_depth.png\n"
           "Raw game depth lacks antialiasing, so supersample for clean edges.\n"
           "Verify alignment with DisplayDepth.fx"
-        : "Depth Map requires DirectX 11 or 12.\n"
-          "Unavailable on this graphics API.",
+        : "Requires DirectX 11 or 12.",
         ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled));
+
+    if (depth_ui && depth_api_ok) {
+        const DepthProbeInfo probe = probe_depth_status_cached(fc.runtime);
+        if (probe.status == DepthCaptureStatus::Ok) {
+            ImGui::TextDisabled("Depth ready (%ux%u)", probe.width, probe.height);
+        } else if (probe.status != DepthCaptureStatus::Off) {
+            text_colored_wrapped(warning_text_color(), depth_unavailable_message(probe.status));
+        }
+    }
 }
 
 void draw_tonemap_section(UiFrameContext &fc) {
-    if (!fc.uses_tonemap) {
+    const bool show_native_preview = fc.is_hdr && fc.hk.native_hdr_display && fc.is_d3d11_or_12;
+    if (!show_native_preview && !fc.uses_tonemap) {
         return;
     }
     ImGui::Separator();
 
-    static constexpr const char *kCurveItems[] = {"Neutral", "BT.2446A", "AgX"};
-    int curve_idx = std::clamp(static_cast<int>(fc.s.tone_curve), 0, 2);
-    bool curve_hovered = false;
-    if (draw_segmented("Curve", curve_idx, kCurveItems, IM_ARRAYSIZE(kCurveItems), "su_curve", &curve_hovered)) {
-        fc.s.tone_curve = static_cast<ToneCurve>(curve_idx);
-        fc.changed = true;
+    if (show_native_preview) {
+        const bool bypass_on = fc.s.debug_bypass_viewfinder;
+        bool preview_ui = fc.s.native_hdr_preview;
+        ImGui::BeginDisabled(bypass_on);
+        if (ImGui::Checkbox("Live SDR Preview", &preview_ui) && !bypass_on) {
+            fc.s.native_hdr_preview = preview_ui;
+            fc.live_changed = true;
+        }
+        ImGui::EndDisabled();
+        tooltip(bypass_on
+            ? "Turn off Bypass Viewfinder under Advanced / Debug to use Live SDR Preview."
+            : "Shows tone-mapped SDR output and Inspection overlays on your HDR display.\n"
+              "Leaves HDR captures untouched and resets on next launch.",
+            ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled));
     }
-    tooltip("Tone-maps the SDR preview and SDR exports without altering HDR files.\n"
-            "Neutral (default) stays closest to native SDR brightness with smooth highlight rolloff.\n"
-            "BT.2446A deepens midtones for stronger HDR punch and maximum highlight detail.\n"
-            "AgX softly desaturates bright highlights toward white.", curve_hovered);
+
+    if (!fc.uses_tonemap) {
+        return;
+    }
+
+    static constexpr const char *kCurveItems[] = {"Neutral", "BT.2446A", "AgX"};
+    fc.changed |= draw_enum_segmented(
+        "Curve", fc.s.tone_curve, kCurveItems, "su_curve",
+        "Tone-maps the SDR preview and SDR exports without altering HDR files.\n"
+        "Neutral (default) stays closest to native SDR brightness with smooth highlight rolloff.\n"
+        "BT.2446A deepens midtone contrast and keeps more highlight detail.\n"
+        "AgX desaturates bright highlights toward white.");
 
     const bool ev_locked = begin_slider_reset_lock("Exposure");
     bool ev_deactivated = false;
@@ -1273,12 +1313,23 @@ void draw_tonemap_section(UiFrameContext &fc) {
             "Double-click or right-click to reset to 0 EV.",
             ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled));
 
-    if (fc.vf_active && fc.s.viewfinder_mode == ViewfinderMode::ElZone) {
-        draw_el_zone_legend();
-    } else if (fc.vf_active && fc.s.viewfinder_mode == ViewfinderMode::Gamut) {
-        text_disabled_wrapped("Gamut: magenta stripes mark wide-gamut colors outside Rec.709 kept in HDR and soft-clipped in SDR.");
-    } else if (fc.vf_active && fc.s.viewfinder_mode == ViewfinderMode::Zebra) {
-        text_disabled_wrapped("Zebra: red stripes mark highlights clipping at the SDR peak (lower Exposure to recover).");
+    if (fc.vf_active) {
+        static constexpr const char *kInspectionItems[] = {"Normal", "EL Zone", "Zebra", "Gamut"};
+        fc.live_changed |= draw_enum_segmented(
+            "Inspection", fc.s.viewfinder_mode, kInspectionItems, "su_insp",
+            "Preview overlay that stays out of saved files and resets on next launch.\n"
+            "Normal (default) shows the tone-mapped SDR preview.\n"
+            "EL Zone maps exposure stops from 18% middle gray.\n"
+            "Zebra marks highlights clipping at the SDR peak with red stripes.\n"
+            "Gamut marks colors outside Rec.709 with magenta stripes.");
+
+        if (fc.s.viewfinder_mode == ViewfinderMode::ElZone) {
+            draw_el_zone_legend();
+        } else if (fc.s.viewfinder_mode == ViewfinderMode::Gamut) {
+            text_disabled_wrapped("Gamut: magenta stripes mark colors outside Rec.709 kept in HDR and soft-clipped in SDR.");
+        } else if (fc.s.viewfinder_mode == ViewfinderMode::Zebra) {
+            text_disabled_wrapped("Zebra: red stripes mark highlights clipping at the SDR peak (lower Exposure to recover).");
+        }
     }
 }
 
@@ -1317,30 +1368,27 @@ void draw_debug_section(UiFrameContext &fc) {
         std::snprintf(mon_buf, sizeof(mon_buf), "Unknown");
     }
 
-    const char *display_str = "SDR";
-    if (hk.native_hdr_display) {
-        display_str = "Native HDR";
-    } else if (fc.is_dxgi) {
-        display_str = (s.spoof_dxgi || s.spoof_nvapi) ? "SDR (Spoofed HDR)" : "SDR (Spoofing Off)";
-    }
+    const bool show_nvapi = hk.nvapi_available && (hk.gpu_vendor_id == 0u || hk.gpu_vendor_id == 0x10DEu);
+    const bool dxgi_spoof_active = s.spoof_dxgi && (hk.dxgi_output_hooked || hk.display_config_hooked);
+    const bool nvapi_spoof_active = show_nvapi && s.spoof_nvapi && !s.hide_nvapi && hk.nvapi_hooked;
+    const char *display_str = hk.native_hdr_display
+        ? (fc.is_hdr ? ((vf.native_hdr_preview && vf.active) ? "Native HDR (Preview=On)" : "Native HDR (Preview=Off)") : "Native HDR")
+        : (fc.is_d3d11_or_12 ? ((dxgi_spoof_active || nvapi_spoof_active) ? "SDR (Spoofed HDR)" : "SDR (Spoofing Off)") : "SDR");
 
     const std::string fg_str = format_fg_flags(hk.fg_flags, hk.hooked_vtable_count);
 
     char queries_buf[96];
     if (hk.optimus_output_fallbacks > 0) {
-        std::snprintf(queries_buf, sizeof(queries_buf), "%u DXGI, %u Optimus fallback",
-                      hk.getdesc1_calls, hk.optimus_output_fallbacks);
+        std::snprintf(queries_buf, sizeof(queries_buf), "%u DXGI, %u Optimus fallback", hk.getdesc1_calls, hk.optimus_output_fallbacks);
     } else {
         std::snprintf(queries_buf, sizeof(queries_buf), "%u DXGI", hk.getdesc1_calls);
     }
 
     char mem_buf[96];
     if (queue_cnt > 0) {
-        std::snprintf(mem_buf, sizeof(mem_buf), "%.1f MB viewfinder, %.1f MB staging, %zu queued",
-                      scratch_mb, staging_mb, queue_cnt);
+        std::snprintf(mem_buf, sizeof(mem_buf), "%.1f MB viewfinder, %.1f MB staging, %zu queued", scratch_mb, staging_mb, queue_cnt);
     } else {
-        std::snprintf(mem_buf, sizeof(mem_buf), "%.1f MB viewfinder, %.1f MB staging",
-                      scratch_mb, staging_mb);
+        std::snprintf(mem_buf, sizeof(mem_buf), "%.1f MB viewfinder, %.1f MB staging", scratch_mb, staging_mb);
     }
 
     const float key_col_w = std::max({
@@ -1372,6 +1420,7 @@ void draw_debug_section(UiFrameContext &fc) {
             row("Active Hooks", hooks_str.c_str());
             row("Frame Gen", fg_str.c_str());
             if (!fc.is_hdr) {
+                char upg_buf[64] = {};
                 const char *upg_str = nullptr;
                 if (vf.swapchain_upgraded) {
                     if (vf.back_format == reshade::api::format::r16g16b16a16_float) {
@@ -1387,6 +1436,9 @@ void draw_debug_section(UiFrameContext &fc) {
                     upg_str = "Off";
                 } else if (fc.is_high_bit) {
                     upg_str = "Not needed (native high-bit)";
+                } else if (is_swapchain_upgrade_skipped(fc.upg)) {
+                    std::snprintf(upg_buf, sizeof(upg_buf), "Skipped (%s)", swapchain_skip_reason_label(fc.upg.skip_reason));
+                    upg_str = upg_buf;
                 } else {
                     upg_str = "Inactive (restart required)";
                 }
@@ -1399,7 +1451,6 @@ void draw_debug_section(UiFrameContext &fc) {
             row("Fullscreen", fs_row_label);
             row("Display Queries", queries_buf);
         }
-        const bool show_nvapi = hk.nvapi_available && (hk.gpu_vendor_id == 0u || hk.gpu_vendor_id == 0x10DEu);
         if (show_nvapi) {
             row("NVAPI HDR", nvapi_str);
         }
@@ -1426,7 +1477,7 @@ void draw_debug_section(UiFrameContext &fc) {
     }
 
     ImGui::Separator();
-    if (fc.is_dxgi) {
+    if (fc.is_d3d11_or_12) {
         bool early_load = !s.early_load_opt_out;
         if (ImGui::Checkbox("Early Load (DllMain)", &early_load)) {
             s.early_load_opt_out = !early_load;
@@ -1444,13 +1495,11 @@ void draw_debug_section(UiFrameContext &fc) {
         tooltip("Registers the add-on under [ADDON] LoadFromDllMain in ReShade.ini\n"
                 "Loads hooks at startup so games detect HDR on next launch.");
         if (!fc.inst->early_load_error.empty()) {
-            ImGui::PushStyleColor(ImGuiCol_Text, error_text_color());
-            ImGui::TextWrapped("%s", fc.inst->early_load_error.c_str());
-            ImGui::PopStyleColor();
+            text_colored_wrapped(error_text_color(), fc.inst->early_load_error.c_str());
         }
     }
 
-    if (fc.is_dxgi && !hk.native_hdr_display) {
+    if (fc.is_d3d11_or_12 && !hk.native_hdr_display) {
         const float box_pad = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::GetStyle().ItemSpacing.x;
         const float max_x = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
         auto wrap_checkbox = [&](bool first, const char *label, bool &val, const char *tip) {
@@ -1464,7 +1513,7 @@ void draw_debug_section(UiFrameContext &fc) {
         wrap_checkbox(true, "Spoof DXGI", s.spoof_dxgi,
                       "Reports an HDR10 display through DXGI and Windows DisplayConfig.\n"
                       "Restart if the game caches display info at launch.");
-        if (hk.nvapi_available && (hk.gpu_vendor_id == 0u || hk.gpu_vendor_id == 0x10DEu)) {
+        if (show_nvapi) {
             wrap_checkbox(false, "Spoof NVAPI", s.spoof_nvapi,
                           "Reports HDR support through NVIDIA NVAPI.\n"
                           "Restart if the game caches display info at launch.");
@@ -1484,25 +1533,11 @@ void draw_debug_section(UiFrameContext &fc) {
 
 void draw_advanced_section(UiFrameContext &fc) {
     if (!ImGui::CollapsingHeader("Advanced")) {
+        fc.inst->dir_was_active = false;
         return;
     }
 
     Settings &s = fc.s;
-    if (fc.vf_active) {
-        static constexpr const char *kInspectionItems[] = {"Normal", "EL Zone", "Zebra", "Gamut"};
-        int mode_idx = static_cast<int>(s.viewfinder_mode);
-        bool insp_hovered = false;
-        if (draw_segmented("Inspection", mode_idx, kInspectionItems, IM_ARRAYSIZE(kInspectionItems), "su_insp", &insp_hovered)) {
-            s.viewfinder_mode = static_cast<ViewfinderMode>(mode_idx);
-            fc.changed = true;
-        }
-        tooltip("Preview overlay for SDR monitors that never appears in saved files.\n"
-                "Normal (default) shows the tone-mapped SDR preview.\n"
-                "EL Zone maps exposure stops from 18% middle gray.\n"
-                "Zebra marks highlights clipping at the SDR peak with red stripes.\n"
-                "Gamut marks wide-gamut colors outside Rec.709 with magenta stripes.", insp_hovered);
-    }
-
     if (fc.uses_tonemap) {
         const bool pw_locked = begin_slider_reset_lock("Reference White");
         int pw = static_cast<int>(std::lround(s.paper_white_nits));
@@ -1514,23 +1549,19 @@ void draw_advanced_section(UiFrameContext &fc) {
         }
         finish_slider_reset_lock(pw_locked, pw_id, pw_moved, pw_deactivated, s.paper_white_nits, 203.0f, fc.changed, fc.live_changed);
         tooltip("Sets diffuse white for the SDR preview and SDR exports.\n"
-                "Raise if the preview looks overexposed or lower if it looks dim.\n"
+                "Raise if SDR output looks overexposed or lower if it looks dim.\n"
                 "Double-click or right-click to reset to 203 nits.",
                 ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled));
     }
 
     if (!fc.is_hdr && fc.is_d3d11) {
-        bool swap_hovered = false;
         static constexpr const char *kSwapItems[] = {"10-bit", "FP16", "Off"};
-        int upg_idx = static_cast<int>(s.swapchain_upgrade);
-        if (draw_segmented("Swapchain", upg_idx, kSwapItems, IM_ARRAYSIZE(kSwapItems), "su_swap", &swap_hovered)) {
-            s.swapchain_upgrade = static_cast<SwapchainUpgradeMode>(upg_idx);
-            fc.changed = true;
-        }
-        tooltip("Upgrades D3D11 8-bit SDR swapchains on next launch or display reset.\n"
-                "10-bit (default) uses RGB10A2 for 10-bit shader precision.\n"
-                "FP16 uses RGBA16F for 16-bit float shader precision.\n"
-                "Off keeps the game's native 8-bit swapchain.", swap_hovered);
+        fc.changed |= draw_enum_segmented(
+            "Swapchain", s.swapchain_upgrade, kSwapItems, "su_swap",
+            "Upgrades D3D11 8-bit SDR swapchains on next launch or display reset.\n"
+            "10-bit (default) upgrades to RGB10A2 for smooth ReShade gradients.\n"
+            "FP16 upgrades to RGBA16F for 16-bit float shader precision.\n"
+            "Off keeps native 8-bit output.");
     }
 
     if (fc.is_dxgi && !fc.hk.native_hdr_display) {
@@ -1561,33 +1592,26 @@ void draw_advanced_section(UiFrameContext &fc) {
                 ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled));
     }
 
-    if (fc.is_hdr && s.export_format == ExportFormat::ExrHdr16) {
+    if (resolve_effective_export_format(s, fc.is_hdr, fc.vf.back_format) == ExportFormat::ExrHdr16) {
         static constexpr const char *kPrimItems[] = {"Rec.709", "Rec.2020", "ACEScg"};
-        int prim_idx = static_cast<int>(s.exr_primaries);
-        bool prim_hovered = false;
-        if (draw_segmented("EXR Primaries", prim_idx, kPrimItems, IM_ARRAYSIZE(kPrimItems), "su_prim", &prim_hovered)) {
-            s.exr_primaries = static_cast<ExrPrimaries>(prim_idx);
-            fc.changed = true;
-        }
-        tooltip("Rec.709 uses standard sRGB color primaries.\n"
-                "Rec.2020 (default) keeps the wide HDR10 gamut.\n"
-                "ACEScg uses AP1 primaries for compositing and grading.", prim_hovered);
+        fc.changed |= draw_enum_segmented(
+            "EXR Primaries", s.exr_primaries, kPrimItems, "su_prim",
+            "Rec.709 uses standard sRGB color primaries.\n"
+            "Rec.2020 (default) preserves wide-gamut colors.\n"
+            "ACEScg uses AP1 primaries for compositing and grading.");
     }
 
-    if (!fc.inst->dir_was_active && fc.inst->dir_synced != s.output_dir_utf8) {
+    if (!fc.inst->dir_was_active &&
+        (fc.inst->dir_synced != s.output_dir_utf8 ||
+         std::strncmp(fc.inst->dir_buf, s.output_dir_utf8.c_str(), sizeof(fc.inst->dir_buf) - 1u) != 0)) {
         std::snprintf(fc.inst->dir_buf, sizeof(fc.inst->dir_buf), "%s", s.output_dir_utf8.c_str());
         fc.inst->dir_synced = s.output_dir_utf8;
     }
     const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
     const float open_w = ImGui::CalcTextSize("Open").x + ImGui::GetStyle().FramePadding.x * 2.0f;
-    const float dir_w = std::max(80.0f * ui_scale(), fc.item_w - open_w - spacing);
-    ImGui::SetNextItemWidth(dir_w);
+    ImGui::SetNextItemWidth(std::max(80.0f * ui_scale(), fc.item_w - open_w - spacing));
     const bool enter = ImGui::InputTextWithHint(
-        "##su_outdir",
-        "Default: Screenshots Unchained",
-        fc.inst->dir_buf,
-        sizeof(fc.inst->dir_buf),
-        ImGuiInputTextFlags_EnterReturnsTrue);
+        "##su_outdir", "Default: Screenshots Unchained", fc.inst->dir_buf, sizeof(fc.inst->dir_buf), ImGuiInputTextFlags_EnterReturnsTrue);
     fc.inst->dir_was_active = ImGui::IsItemActive();
     const bool deactivated = ImGui::IsItemDeactivatedAfterEdit();
     bool dir_hovered = ImGui::IsItemHovered();
@@ -1621,9 +1645,7 @@ void draw_advanced_section(UiFrameContext &fc) {
         tooltip(dir_tip.c_str(), true);
     }
     if (!fc.inst->open_dir_error.empty()) {
-        ImGui::PushStyleColor(ImGuiCol_Text, error_text_color());
-        ImGui::TextWrapped("%s", fc.inst->open_dir_error.c_str());
-        ImGui::PopStyleColor();
+        text_colored_wrapped(error_text_color(), fc.inst->open_dir_error.c_str());
     }
 
     if (ImGui::Checkbox("Separate Window", &s.separate_window)) {
@@ -1651,16 +1673,24 @@ void draw_advanced_section(UiFrameContext &fc) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.98f, 0.98f, 1.0f));
         if (ImGui::Button("Confirm Reset##su_rst_yes")) {
             reset_settings(fc.runtime);
-            ensure_early_load_configured(get_self_addon_filename(), true);
+            const std::string self_name = get_self_addon_filename();
+            ensure_early_load_configured(self_name, true);
+            const bool early_listed = !self_name.empty() &&
+                (is_early_load_auto_configured() || is_addon_listed_in_early_load_ini(self_name));
+            const std::string reset_early_err = (fc.is_d3d11_or_12 && !early_listed)
+                ? "Could not write to ReShade.ini. Check folder permissions or update [ADDON] LoadFromDllMain manually."
+                : std::string();
             reset_hotkey_suppression();
             clear_hotkey_listen_state();
             g_reset_lock_id = 0;
+            g_sdr_last_high_bit = true;
+            g_depth_probe_cache = DepthProbeCache{};
             for (auto &inst : g_ui) {
                 inst.dir_synced.clear();
                 inst.dir_buf[0] = '\0';
                 inst.dir_was_active = false;
                 inst.open_dir_error.clear();
-                inst.early_load_error.clear();
+                inst.early_load_error = reset_early_err;
                 inst.confirm_reset = false;
             }
             fc.changed = false;
@@ -1696,15 +1726,15 @@ void draw_guide_section() {
         ImGui::Spacing();
     };
     guide_item("How It Works",
-               "On SDR monitors, Screenshots Unchained reports an HDR10 display so games and ReShade shaders render in HDR. Captures run before the viewfinder tone-maps the live preview, keeping menus and overlays out of saved files. Native HDR monitors pass through untouched.");
+               "On SDR monitors, Screenshots Unchained reports an HDR10 display so games and ReShade shaders render in HDR. Captures run before the viewfinder tone-maps the live preview, keeping menus and overlays out of saved files. Native HDR monitors pass through untouched unless Live SDR Preview is on.");
     guide_item("Game Still in SDR?",
                "Turn on HDR in the game's display settings and match its peak brightness slider to Reported Peak (1000 nits default). If HDR stays locked, switch the game to borderless window mode or restart once.");
     guide_item("HDR Files Look Dim or Gray?",
-               "HDR PNG and JXL files store raw PQ light levels and need an HDR-aware viewer (Windows Photos, modern browsers or HDR photo editors). SDR-only viewers read PQ values as sRGB, making the image look dim and washed out. Keep SDR Copy on for sharing.");
+               "HDR PNG and JXL files store PQ light levels for HDR-aware viewers (Windows Photos, modern browsers or HDR editors). SDR-only viewers treat PQ values as sRGB, so colors look dim and flat. Keep SDR Copy on for sharing.");
     guide_item("Formats and Bit Depth",
-               "16-bit PNG matches 12-bit JXL (and 10-bit JXL on RGB10A2) in visual quality because PNG supports only 8-bit and 16-bit containers. Choose JXL for smaller files or OpenEXR for linear FP16 grading.");
+               "16-bit PNG matches 12-bit JXL (and 10-bit JXL on RGB10A2) in visual quality because PNG supports only 8-bit and 16-bit containers. Choose JXL for smaller files or OpenEXR for linear FP16 grading in HDR or SDR.");
     guide_item("Depth Map",
-               "On DirectX 11 and 12, Depth Map captures linear depth from ReShade's Generic Depth add-on (float Z in OpenEXR or a 16-bit *_depth.png). Verify alignment with DisplayDepth.fx and supersample for clean edges.");
+               "On DirectX 11 and 12, Depth Map saves linear depth from ReShade's Generic Depth add-on (float Z in OpenEXR or a 16-bit *_depth.png). Verify alignment with DisplayDepth.fx and supersample for clean edges. Requires non-MSAA depth and active effects, or [DEPTH] DepthCopyBeforeClears=1 in ReShade.ini when effects are off.");
     guide_item("8-Bit SDR Games",
                "In D3D11 SDR games, Swapchain upgrades 8-bit output to 10-bit or FP16 before ReShade shaders run. Restart the game after changing Swapchain.");
 }
@@ -1721,6 +1751,7 @@ void draw_unchained_ui(reshade::api::effect_runtime *runtime, UiContext ctx) {
     fc.vf = get_viewfinder_telemetry();
     fc.hk = get_hook_telemetry();
     fc.cap = get_capture_telemetry();
+    fc.upg = get_swapchain_upgrade_state_for_runtime(runtime);
 
     fc.api = (runtime != nullptr && runtime->get_device() != nullptr)
         ? runtime->get_device()->get_api()
@@ -1741,10 +1772,12 @@ void draw_unchained_ui(reshade::api::effect_runtime *runtime, UiContext ctx) {
     const char *upg_tag = (fc.vf.back_format == reshade::api::format::r16g16b16a16_float)
         ? "FP16 Upgrade"
         : "10-bit Upgrade";
-    fc.stage_tag = fc.vf.native_hdr_bypass
-        ? "Native HDR"
-        : (fc.vf.active ? "SDR Viewfinder"
-                        : (fc.vf.swapchain_upgraded ? upg_tag : "Passthrough"));
+    fc.stage_tag = (fc.vf.native_hdr_preview && fc.vf.active)
+        ? "Native HDR (Preview)"
+        : (fc.vf.native_hdr_bypass
+               ? "Native HDR"
+               : (fc.vf.active ? "SDR Viewfinder"
+                               : (fc.vf.swapchain_upgraded ? upg_tag : "Passthrough")));
 
     ImGui::PushID(ctx == UiContext::Tab ? "su_tab" : "su_addons");
 
@@ -1858,14 +1891,16 @@ bool on_unchained_open_overlay(reshade::api::effect_runtime *runtime, bool open,
         }
         const bool esc_key = raw_async_key_down(VK_ESCAPE) ||
             ((runtime != nullptr) && (runtime->is_key_pressed(VK_ESCAPE) || runtime->is_key_down(VK_ESCAPE)));
-        if ((g_listening_id != 0 && esc_key) || is_recent_esc_cancel()) {
-            clear_hotkey_listen_state();
-            notify_hotkey_esc_canceled();
+        if (esc_key && (g_listening_id != 0 || is_recent_esc_cancel())) {
+            if (g_listening_id != 0) {
+                clear_hotkey_listen_state();
+                notify_hotkey_esc_canceled();
+            }
             return true;
         }
         // Block overlay close while recording a shortcut so the overlay toggle key itself can be bound.
         if (g_listening_id != 0 && is_hotkey_listening_active() &&
-            source != reshade::api::input_source::gamepad &&
+            source == reshade::api::input_source::keyboard &&
             runtime != nullptr && runtime->last_key_pressed() != 0u) {
             return true;
         }
@@ -1878,6 +1913,9 @@ bool on_unchained_open_overlay(reshade::api::effect_runtime *runtime, bool open,
 }
 
 void on_unchained_destroy_runtime(reshade::api::effect_runtime *runtime) {
+    if (runtime == nullptr || runtime == g_depth_probe_cache.runtime) {
+        g_depth_probe_cache = DepthProbeCache{};
+    }
     if (runtime == nullptr || runtime == g_overlay_runtime || (g_overlay_open && g_overlay_runtime == nullptr)) {
         reset_overlay_ui_state();
     }

@@ -49,6 +49,13 @@ void on_overlay_closed_hotkeys();
 void reset_hotkey_suppression();
 
 void invalidate_reshade_hotkey_cache();
+bool hotkey_binding_conflicts_with_reshade(
+    int vk,
+    bool ctrl,
+    bool shift,
+    CaptureAltMode alt_mode,
+    const ReShadeKeyBinding &rs_key,
+    bool force_modifiers);
 bool hotkey_matches_reshade_screenshot(reshade::api::effect_runtime *rt, const Settings &s);
 bool hotkey_conflicts_with_reshade_overlay(
     const Settings &s,

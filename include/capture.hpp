@@ -42,6 +42,7 @@ enum class DepthCaptureStatus : int {
     UnsupportedApi,
     EffectsOff,
     NoDepthSrv,
+    MsaaUnsupported,
     PipelineInit,
     StagingAlloc,
     MapFailed,
@@ -103,6 +104,19 @@ bool get_capture_toast(CaptureToast &out);
 CaptureTelemetry get_capture_telemetry();
 const char *capture_outcome_label(CaptureOutcome outcome);
 const char *capture_error_stage_label(CaptureErrorStage stage);
-const char *depth_capture_status_label(DepthCaptureStatus status) noexcept;
+inline const char *depth_capture_status_label(DepthCaptureStatus status) noexcept {
+    switch (status) {
+    case DepthCaptureStatus::Ok:              return "Ok";
+    case DepthCaptureStatus::UnsupportedApi:  return "UnsupportedApi";
+    case DepthCaptureStatus::EffectsOff:      return "EffectsOff";
+    case DepthCaptureStatus::NoDepthSrv:      return "NoDepthSrv";
+    case DepthCaptureStatus::MsaaUnsupported: return "MsaaUnsupported";
+    case DepthCaptureStatus::PipelineInit:    return "PipelineInit";
+    case DepthCaptureStatus::StagingAlloc:    return "StagingAlloc";
+    case DepthCaptureStatus::MapFailed:       return "MapFailed";
+    case DepthCaptureStatus::EncodeFailed:    return "EncodeFailed";
+    default:                                  return "Off";
+    }
+}
 
 } // namespace su

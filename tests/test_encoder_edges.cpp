@@ -1203,6 +1203,90 @@ void run_encoder_edge_tests() {
               "Companion _depth directory collision populates stats.last_os_error while primary succeeds");
     }
 
+    {
+        const uint8_t dummy_px = 0u;
+        std::string ovf_err;
+        const auto wrap_path = tmp_dir / L"png_zlib_wrap.png";
+        check(!encode_png_rgb(wrap_path, 715750000u, 1u, 16u, &dummy_px, false, false, 0.0f, 0.0f, 1000.0f, 0.005f, ovf_err) &&
+              ovf_err.find("32-bit zlib") != std::string::npos && !std::filesystem::exists(wrap_path),
+              "encode_png_rgb rejects dimensions where deflate bound wraps 32-bit mz_ulong");
+
+        ovf_err.clear();
+        const auto over_path = tmp_dir / L"png_zlib_over.png";
+        check(!encode_png_rgb(over_path, 0x10000000u, 4u, 16u, &dummy_px, false, false, 0.0f, 0.0f, 1000.0f, 0.005f, ovf_err) &&
+              ovf_err.find("32-bit zlib") != std::string::npos && !std::filesystem::exists(over_path),
+              "encode_png_rgb rejects filtered_total exceeding 32-bit mz_ulong");
+    }
+
+    {
+        RawCaptureData fp16_pq;
+        fp16_pq.width = 16;
+        fp16_pq.height = 8;
+        fp16_pq.dxgi_format = 10;
+        fp16_pq.color_kind = SourceColorKind::Hdr10Pq;
+        fp16_pq.pixel_stride = 8;
+        fp16_pq.row_stride = 16 * 8;
+        fp16_pq.pixels.resize(16u * 8u * 8u);
+        const uint16_t hpq = float_to_half(nits_to_pq(203.0f));
+        const uint16_t h1 = float_to_half(1.0f);
+        const uint16_t px_pq[4] = {hpq, hpq, hpq, h1};
+        for (size_t i = 0; i < 16u * 8u; ++i) {
+            std::memcpy(fp16_pq.pixels.data() + i * 8u, px_pq, 8);
+        }
+
+        CaptureEncodeOptions opts;
+        opts.sdr_copy_format = SdrCopyFormat::Off;
+        opts.export_format = ExportFormat::PngHdr16;
+        opts.output_path = tmp_dir / L"fp16_pq_hdr.png";
+        check(encode_and_write_capture(fp16_pq, opts, nullptr, stats, err), err.c_str());
+        {
+            uint32_t pw = 0, ph = 0;
+            uint8_t pbd = 0;
+            std::vector<uint8_t> px;
+            check(decode_png_rgb_for_test(opts.output_path, pw, ph, pbd, px) && pbd == 16u && px.size() >= 6u,
+                  "FP16 Hdr10Pq PNG16 decodes cleanly");
+            const float nits_r = pq_to_nits(static_cast<float>(read_be16(px.data())) / 65535.0f);
+            check(std::fabs(nits_r - 203.0f) < 3.0f, "FP16 Hdr10Pq PNG16 preserves 203-nit PQ luminance");
+        }
+
+        opts.export_format = ExportFormat::ExrHdr16;
+        opts.exr_primaries = ExrPrimaries::Rec2020;
+        opts.exr_compression = ExrCompression::Zip;
+        opts.output_path = tmp_dir / L"fp16_pq_hdr.exr";
+        check(encode_and_write_capture(fp16_pq, opts, nullptr, stats, err), err.c_str());
+        {
+            const std::vector<uint8_t> bytes = read_file_bytes(opts.output_path);
+            EXRVersion ver{};
+            EXRHeader hdr{};
+            InitEXRHeader(&hdr);
+            const char *perr = nullptr;
+            const bool hdr_ok = !bytes.empty() &&
+                ParseEXRVersionFromMemory(&ver, bytes.data(), bytes.size()) == TINYEXR_SUCCESS &&
+                ParseEXRHeaderFromMemory(&hdr, &ver, bytes.data(), bytes.size(), &perr) == TINYEXR_SUCCESS;
+            if (perr != nullptr) {
+                FreeEXRErrorMessage(perr);
+                perr = nullptr;
+            }
+            check(hdr_ok, "FP16 Hdr10Pq Rec.2020 EXR header valid");
+            if (hdr_ok) {
+                EXRImage img{};
+                InitEXRImage(&img);
+                const bool img_ok = LoadEXRImageFromMemory(&img, &hdr, bytes.data(), bytes.size(), &perr) == TINYEXR_SUCCESS;
+                if (perr != nullptr) {
+                    FreeEXRErrorMessage(perr);
+                    perr = nullptr;
+                }
+                check(img_ok, "FP16 Hdr10Pq Rec.2020 EXR image load");
+                if (img_ok) {
+                    const float r0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[2])[0]);
+                    check(std::fabs(r0 - 1.0f) < 2e-2f, "FP16 Hdr10Pq Rec.2020 EXR maps 203 nits to ~1.0 linear");
+                    FreeEXRImage(&img);
+                }
+                FreeEXRHeader(&hdr);
+            }
+        }
+    }
+
     remove_tree_long(tmp_dir);
 }
 

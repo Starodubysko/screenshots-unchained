@@ -247,6 +247,13 @@ bool read_cached_rs_overlay_locked(
     return true;
 }
 
+bool read_cached_rs_force_modifiers_locked(reshade::api::effect_runtime *rt) {
+    ReShadeKeyBinding dummy{};
+    bool force_mods = true;
+    read_cached_rs_overlay_locked(rt, dummy, force_mods);
+    return g_cached_rs_overlay.valid ? g_cached_rs_overlay.force_modifiers : true;
+}
+
 } // namespace
 
 void set_hotkey_listening(bool active, uint32_t frame_id) {
@@ -375,37 +382,44 @@ bool hotkey_matches_reshade_screenshot(reshade::api::effect_runtime *rt, const S
         return false;
     }
     ReShadeKeyBinding rs{};
+    bool force_mods = true;
     {
         std::lock_guard<std::mutex> lock(g_hk_mutex);
         if (!read_cached_rs_key_locked(rt, rs)) {
             return false;
         }
+        force_mods = read_cached_rs_force_modifiers_locked(rt);
     }
-    if (rs.vk != static_cast<uint32_t>(s.capture_vk) ||
-        rs.ctrl != s.capture_ctrl ||
-        rs.shift != s.capture_shift) {
+    return hotkey_conflicts_with_reshade_overlay(s, rs, force_mods);
+}
+
+bool hotkey_binding_conflicts_with_reshade(
+    int vk,
+    bool ctrl,
+    bool shift,
+    CaptureAltMode alt_mode,
+    const ReShadeKeyBinding &rs_key,
+    bool force_modifiers) {
+    if (vk <= 0 || rs_key.vk == 0u || rs_key.vk != static_cast<uint32_t>(vk)) {
         return false;
     }
-    const bool want_alt = (s.capture_alt_mode != CaptureAltMode::Off);
-    return rs.alt == want_alt;
+    const bool want_alt = (alt_mode != CaptureAltMode::Off);
+    if (force_modifiers) {
+        return ctrl == rs_key.ctrl &&
+               shift == rs_key.shift &&
+               want_alt == rs_key.alt;
+    }
+    return (!rs_key.ctrl || ctrl) &&
+           (!rs_key.shift || shift) &&
+           (!rs_key.alt || want_alt);
 }
 
 bool hotkey_conflicts_with_reshade_overlay(
     const Settings &s,
     const ReShadeKeyBinding &overlay_key,
     bool force_modifiers) {
-    if (overlay_key.vk == 0u || overlay_key.vk != static_cast<uint32_t>(s.capture_vk)) {
-        return false;
-    }
-    const bool want_alt = (s.capture_alt_mode != CaptureAltMode::Off);
-    if (force_modifiers) {
-        return s.capture_ctrl == overlay_key.ctrl &&
-               s.capture_shift == overlay_key.shift &&
-               want_alt == overlay_key.alt;
-    }
-    return (!overlay_key.ctrl || s.capture_ctrl) &&
-           (!overlay_key.shift || s.capture_shift) &&
-           (!overlay_key.alt || want_alt);
+    return hotkey_binding_conflicts_with_reshade(
+        s.capture_vk, s.capture_ctrl, s.capture_shift, s.capture_alt_mode, overlay_key, force_modifiers);
 }
 
 bool hotkey_conflicts_with_reshade_overlay(reshade::api::effect_runtime *rt, const Settings &s) {
@@ -581,9 +595,21 @@ bool poll_capture_hotkeys(reshade::api::effect_runtime *rt) {
     }
     if (rs_key_fired) {
         const ModifierState &rs_mods = (rs_key.vk == VK_SNAPSHOT) ? snap_mods : live_mods;
+        const bool force_mods = read_cached_rs_force_modifiers_locked(rt);
         const CaptureAltMode rs_alt = rs_key.alt ? CaptureAltMode::Any : CaptureAltMode::Off;
-        if (modifiers_match_hotkey(rs_mods, rs_key.ctrl, rs_key.shift, rs_alt)) {
-            return true;
+        if (force_mods) {
+            if (modifiers_match_hotkey(rs_mods, rs_key.ctrl, rs_key.shift, rs_alt)) {
+                return true;
+            }
+        } else {
+            const bool alt_any =
+                rs_mods.alt_any || rs_mods.l_alt || rs_mods.r_alt || (rs_mods.alt_mode != CaptureAltMode::Off);
+            if (!rs_mods.win &&
+                (!rs_key.ctrl || rs_mods.ctrl) &&
+                (!rs_key.shift || rs_mods.shift) &&
+                (!rs_key.alt || alt_any)) {
+                return true;
+            }
         }
     }
 
@@ -691,6 +717,9 @@ std::string format_hotkey_modifiers(bool ctrl, bool shift, CaptureAltMode alt_mo
 }
 
 std::string format_hotkey(int vk, bool ctrl, bool shift, CaptureAltMode alt_mode) {
+    if (vk == 0) {
+        return "None";
+    }
     return format_hotkey_modifiers(ctrl, shift, alt_mode) + key_name(vk);
 }
 

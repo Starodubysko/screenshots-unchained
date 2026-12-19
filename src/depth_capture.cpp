@@ -7,6 +7,7 @@
 #include "ps_copy_depth.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <mutex>
 #include <unordered_map>
@@ -64,8 +65,13 @@ struct ResolvedDepthSource {
     reshade::api::resource_usage restore_state = reshade::api::resource_usage::undefined;
 };
 
+constexpr uint64_t kDepthIdleFrames = 600u;
+constexpr uint64_t kDepthDisabledDelayFrames = 8u;
+
 std::mutex g_depth_mutex;
 DepthGpuResources g_depth_gpu;
+std::atomic<bool> g_depth_gpu_ready{false};
+std::atomic<uint64_t> g_depth_idle_frames{0};
 std::unordered_map<reshade::api::effect_runtime *, bool> g_gd_runs_before_us_map;
 
 void release_depth_gpu_locked(reshade::api::command_queue *wait_queue = nullptr) {
@@ -80,6 +86,8 @@ void release_depth_gpu_locked(reshade::api::command_queue *wait_queue = nullptr)
         if (g_depth_gpu.rt_res.handle) dev->destroy_resource(g_depth_gpu.rt_res);
     }
     g_depth_gpu = DepthGpuResources{};
+    g_depth_gpu_ready.store(false, std::memory_order_release);
+    g_depth_idle_frames.store(0u, std::memory_order_relaxed);
 }
 
 bool ensure_depth_gpu_locked(
@@ -99,6 +107,7 @@ bool ensure_depth_gpu_locked(
         }
         if (queue != nullptr) g_depth_gpu.queue = queue;
         if (sc != nullptr) g_depth_gpu.swapchain = sc;
+        g_depth_idle_frames.store(0u, std::memory_order_relaxed);
         return true;
     }
 
@@ -137,6 +146,8 @@ bool ensure_depth_gpu_locked(
 
     g_depth_gpu.rt_is_copy_source = false;
     g_depth_gpu.ready = true;
+    g_depth_gpu_ready.store(true, std::memory_order_release);
+    g_depth_idle_frames.store(0u, std::memory_order_relaxed);
     return true;
 }
 
@@ -264,6 +275,7 @@ ResolvedDepthSource resolve_depth_source_locked(
     const bool gd_runs_before_us = gd_runs_before_us_locked(rt, gd != nullptr);
     const bool is_d3d11 = (dev->get_api() == device_api::d3d11);
     bool gd_blocked_by_effects_off = false;
+    bool rejected_msaa = false;
 
     // Generic Depth private data handles upscaled depth and presets without depth shaders.
     // When loaded before Generic Depth, finish_effects sees depth already in shader_resource.
@@ -273,47 +285,65 @@ ResolvedDepthSource resolve_depth_source_locked(
          gd->override_depth_stencil.handle != 0)) {
         const resource_view_desc vdesc = dev->get_resource_view_desc(gd->selected_shader_resource);
         const resource res = dev->get_resource_from_view(gd->selected_shader_resource);
-        if (vdesc.type == resource_view_type::texture_2d &&
+        const bool is_2d_view = (vdesc.type == resource_view_type::texture_2d);
+        const bool is_2d_ms_view = (vdesc.type == resource_view_type::texture_2d_multisample);
+        if ((is_2d_view || is_2d_ms_view) &&
             !is_incompatible_depth_view_format(vdesc.format) &&
             res.handle != 0) {
             const resource_desc desc = dev->get_resource_desc(res);
-            if (desc.type == resource_type::texture_2d && desc.texture.samples <= 1 &&
+            if (desc.type == resource_type::texture_2d &&
                 desc.texture.width > 0 && desc.texture.height > 0) {
-                const uint32_t src_w = mip_dim(desc.texture.width, vdesc.texture.first_level);
-                const uint32_t src_h = mip_dim(desc.texture.height, vdesc.texture.first_level);
-                if (gd->using_backup_texture) {
-                    if (!effects_ran_this_frame) {
-                        int copy_before_clears = 0;
-                        reshade::get_config_value(rt, "DEPTH", "DepthCopyBeforeClears", copy_before_clears);
-                        if (copy_before_clears == 0) {
-                            out_status = DepthCaptureStatus::EffectsOff;
-                            return out;
+                if (desc.texture.samples > 1 || is_2d_ms_view) {
+                    rejected_msaa = true;
+                } else {
+                    const uint32_t src_w = mip_dim(desc.texture.width, vdesc.texture.first_level);
+                    const uint32_t src_h = mip_dim(desc.texture.height, vdesc.texture.first_level);
+                    if (gd->using_backup_texture) {
+                        if (!effects_ran_this_frame) {
+                            int copy_before_clears = 0;
+                            reshade::get_config_value(rt, "DEPTH", "DepthCopyBeforeClears", copy_before_clears);
+                            if (copy_before_clears == 0) {
+                                out_status = DepthCaptureStatus::EffectsOff;
+                                return out;
+                            }
                         }
+                        const bool in_copy_dest = !effects_ran_this_frame || !in_finish_effects || gd_runs_before_us;
+                        out.srv = gd->selected_shader_resource;
+                        out.res = res;
+                        out.desc = desc;
+                        out.src_width = src_w;
+                        out.src_height = src_h;
+                        out.restore_state = in_copy_dest ? resource_usage::copy_dest : resource_usage::undefined;
+                        out_status = DepthCaptureStatus::Ok;
+                        return out;
                     }
-                    const bool in_copy_dest = !effects_ran_this_frame || !in_finish_effects || gd_runs_before_us;
-                    out.srv = gd->selected_shader_resource;
-                    out.res = res;
-                    out.desc = desc;
-                    out.src_width = src_w;
-                    out.src_height = src_h;
-                    out.restore_state = in_copy_dest ? resource_usage::copy_dest : resource_usage::undefined;
-                    out_status = DepthCaptureStatus::Ok;
-                    return out;
+                    if (in_finish_effects || is_d3d11) {
+                        const bool gd_already_finished = (!effects_ran_this_frame || !in_finish_effects || gd_runs_before_us);
+                        out.srv = gd->selected_shader_resource;
+                        out.res = res;
+                        out.desc = desc;
+                        out.src_width = src_w;
+                        out.src_height = src_h;
+                        out.restore_state = gd_already_finished
+                            ? (resource_usage::depth_stencil | resource_usage::shader_resource)
+                            : resource_usage::undefined;
+                        out_status = DepthCaptureStatus::Ok;
+                        return out;
+                    }
+                    gd_blocked_by_effects_off = true;
                 }
-                if (in_finish_effects || is_d3d11) {
-                    const bool gd_already_finished = (!effects_ran_this_frame || !in_finish_effects || gd_runs_before_us);
-                    out.srv = gd->selected_shader_resource;
-                    out.res = res;
-                    out.desc = desc;
-                    out.src_width = src_w;
-                    out.src_height = src_h;
-                    out.restore_state = gd_already_finished
-                        ? (resource_usage::depth_stencil | resource_usage::shader_resource)
-                        : resource_usage::undefined;
-                    out_status = DepthCaptureStatus::Ok;
-                    return out;
-                }
-                gd_blocked_by_effects_off = true;
+            }
+        }
+    } else if (gd != nullptr && gd->selected_shader_resource.handle == 0) {
+        const resource gd_ds = (gd->override_depth_stencil.handle != 0)
+            ? gd->override_depth_stencil
+            : gd->selected_depth_stencil;
+        if (gd_ds.handle != 0) {
+            const resource_desc ds_desc = dev->get_resource_desc(gd_ds);
+            if (ds_desc.type == resource_type::texture_2d &&
+                ds_desc.texture.samples > 1 &&
+                ds_desc.texture.width > 0 && ds_desc.texture.height > 0) {
+                rejected_msaa = true;
             }
         }
     }
@@ -327,7 +357,9 @@ ResolvedDepthSource resolve_depth_source_locked(
             return false;
         }
         const resource_view_desc vdesc = dev->get_resource_view_desc(srv);
-        if (vdesc.type != resource_view_type::texture_2d ||
+        const bool is_2d_view = (vdesc.type == resource_view_type::texture_2d);
+        const bool is_2d_ms_view = (vdesc.type == resource_view_type::texture_2d_multisample);
+        if ((!is_2d_view && !is_2d_ms_view) ||
             is_incompatible_depth_view_format(vdesc.format)) {
             return false;
         }
@@ -336,7 +368,7 @@ ResolvedDepthSource resolve_depth_source_locked(
             return false;
         }
         const resource_desc desc = dev->get_resource_desc(res);
-        if (desc.type != resource_type::texture_2d || desc.texture.samples > 1 ||
+        if (desc.type != resource_type::texture_2d ||
             desc.texture.width == 0 || desc.texture.height == 0) {
             return false;
         }
@@ -352,6 +384,10 @@ ResolvedDepthSource resolve_depth_source_locked(
         const uint32_t min_generic_dim = is_known_depth_var ? 16u : 64u;
         const bool reasonable_size = (src_w >= min_generic_dim && src_h >= min_generic_dim);
         if (!is_ds && !strict_fmt && !(generic_fmt && name_mentions_depth && reasonable_size)) {
+            return false;
+        }
+        if (desc.texture.samples > 1 || is_2d_ms_view) {
+            rejected_msaa = true;
             return false;
         }
         if (out_strong_depth != nullptr) {
@@ -415,7 +451,13 @@ ResolvedDepthSource resolve_depth_source_locked(
         out_status = DepthCaptureStatus::Ok;
         return best;
     }
-    out_status = gd_blocked_by_effects_off ? DepthCaptureStatus::EffectsOff : DepthCaptureStatus::NoDepthSrv;
+    if (gd_blocked_by_effects_off) {
+        out_status = DepthCaptureStatus::EffectsOff;
+    } else if (rejected_msaa) {
+        out_status = DepthCaptureStatus::MsaaUnsupported;
+    } else {
+        out_status = DepthCaptureStatus::NoDepthSrv;
+    }
     return out;
 }
 
@@ -470,6 +512,53 @@ void on_depth_destroy_device(reshade::api::device *dev) {
     }
 }
 
+DepthProbeInfo probe_depth_status(reshade::api::effect_runtime *runtime) {
+    DepthProbeInfo info{};
+    if (!get_hot_settings().include_depth) {
+        info.status = DepthCaptureStatus::Off;
+        return info;
+    }
+    if (runtime == nullptr || runtime->get_device() == nullptr) {
+        info.status = DepthCaptureStatus::UnsupportedApi;
+        return info;
+    }
+    reshade::api::device *dev = runtime->get_device();
+    if (!gpu::is_d3d11_or_d3d12(dev)) {
+        info.status = DepthCaptureStatus::UnsupportedApi;
+        return info;
+    }
+
+    uint32_t target_w = 0;
+    uint32_t target_h = 0;
+    if (runtime->get_back_buffer_count() > 0) {
+        const reshade::api::resource bb = runtime->get_current_back_buffer();
+        if (bb.handle != 0) {
+            const auto bb_desc = dev->get_resource_desc(bb);
+            if (bb_desc.type == reshade::api::resource_type::texture_2d) {
+                target_w = bb_desc.texture.width;
+                target_h = bb_desc.texture.height;
+            }
+        }
+    }
+
+    bool any_tech = false;
+    if (runtime->get_effects_state()) {
+        runtime->enumerate_techniques(nullptr, [&](reshade::api::effect_runtime *, reshade::api::effect_technique) {
+            any_tech = true;
+        });
+    }
+    const bool effects_active = runtime->get_effects_state() && any_tech;
+
+    std::lock_guard<std::mutex> lock(g_depth_mutex);
+    const ResolvedDepthSource depth = resolve_depth_source_locked(
+        runtime, dev, target_w, target_h, effects_active, effects_active, info.status);
+    if (depth.srv.handle != 0 && info.status == DepthCaptureStatus::Ok) {
+        info.width = depth.src_width;
+        info.height = depth.src_height;
+    }
+    return info;
+}
+
 bool wants_depth_capture(reshade::api::swapchain *sc, reshade::api::resource back_buffer) {
     if (!is_capture_requested() || sc == nullptr || sc->get_device() == nullptr || back_buffer.handle == 0) {
         return false;
@@ -491,7 +580,18 @@ reshade::api::resource prepare_depth_copy(
     DepthCaptureStatus &out_status) {
     using namespace reshade::api;
     out_status = DepthCaptureStatus::Off;
-    if (!is_capture_requested() || !get_hot_settings().include_depth) {
+    const bool include_depth = get_hot_settings().include_depth;
+    if (!is_capture_requested() || !include_depth) {
+        if (g_depth_gpu_ready.load(std::memory_order_acquire)) {
+            const uint64_t idle = g_depth_idle_frames.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            const uint64_t limit = include_depth ? kDepthIdleFrames : kDepthDisabledDelayFrames;
+            if (idle >= limit) {
+                std::lock_guard<std::mutex> lock(g_depth_mutex);
+                if (g_depth_gpu.ready && g_depth_idle_frames.load(std::memory_order_relaxed) >= limit) {
+                    release_depth_gpu_locked(g_depth_gpu.queue);
+                }
+            }
+        }
         return {0};
     }
     if (sc == nullptr || sc->get_device() == nullptr || back_buffer.handle == 0) {
@@ -520,6 +620,8 @@ reshade::api::resource prepare_depth_copy(
     if (depth.srv.handle == 0) {
         if (out_status == DepthCaptureStatus::EffectsOff) {
             SU_WARN("Depth capture skipped: effects are off and [DEPTH] DepthCopyBeforeClears is 0");
+        } else if (out_status == DepthCaptureStatus::MsaaUnsupported) {
+            SU_WARN("Depth capture skipped: MSAA depth buffer is unsupported");
         } else if (out_status == DepthCaptureStatus::NoDepthSrv) {
             const auto *gd = rt->get_private_data<GenericDepthData>();
             uint32_t ds_samples = 0;

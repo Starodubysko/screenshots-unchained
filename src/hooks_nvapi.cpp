@@ -195,7 +195,12 @@ NvAPI_Status __cdecl hook_GetDisplayIdByDisplayName(const char *name, NvU32 *id)
     const PFN_GetDisplayIdByDisplayName orig = real_GetDisplayIdByDisplayName.load(std::memory_order_acquire);
     const NvAPI_Status status = orig ? orig(name, id) : -1;
     if (is_non_nvidia_active_gpu() || is_native_hdr_display() || status == kNvApiOk ||
-        id == nullptr || !get_hot_settings().spoof_nvapi) {
+        name == nullptr || name[0] == '\0' || id == nullptr || !get_hot_settings().spoof_nvapi) {
+        return status;
+    }
+    DEVMODEA dm{};
+    dm.dmSize = sizeof(dm);
+    if (EnumDisplaySettingsExA(name, ENUM_CURRENT_SETTINGS, &dm, 0) == FALSE) {
         return status;
     }
     *id = kFakeOptimusDisplayId;
@@ -298,9 +303,17 @@ void install_nvapi_hook(bool allow_load_library) {
         return;
     }
 
-    HMODULE nvapi = GetModuleHandleW(L"nvapi64.dll");
-    if (nvapi == nullptr && allow_load_library) {
+    HMODULE nvapi = nullptr;
+    // Pin an already-loaded nvapi64.dll so game FreeLibrary calls cannot unmap hooked targets.
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"nvapi64.dll", &nvapi) && allow_load_library) {
         nvapi = LoadLibraryW(L"nvapi64.dll");
+        if (nvapi != nullptr) {
+            HMODULE pinned = nullptr;
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                reinterpret_cast<LPCWSTR>(nvapi),
+                &pinned);
+        }
     }
     if (nvapi == nullptr) {
         return;
@@ -309,6 +322,7 @@ void install_nvapi_hook(bool allow_load_library) {
 
     bool ok = false;
     bool newly_installed = false;
+    PFN_nvapi_QueryInterface qi = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_hook_mutex);
         if (g_nvapi_hooked.load(std::memory_order_acquire)) {
@@ -317,6 +331,29 @@ void install_nvapi_hook(bool allow_load_library) {
         ok = install_hook_atomic_locked(target, &hook_nvapi_QueryInterface, real_nvapi_QueryInterface, &newly_installed);
         if (ok) {
             g_nvapi_hooked.store(true, std::memory_order_release);
+            qi = real_nvapi_QueryInterface.load(std::memory_order_acquire);
+        }
+    }
+
+    if (ok && qi != nullptr) {
+        // Proactively hook the known HDR and Optimus entry points in case nvapi64.lib already cached them.
+        if (void *fn = qi(kIdGetHdrCapabilities)) {
+            hook_nvapi_fn(fn, &hook_GetHdrCapabilities, real_GetHdrCapabilities);
+        }
+        if (void *fn = qi(kIdHdrColorControl)) {
+            hook_nvapi_fn(fn, &hook_HdrColorControl, real_HdrColorControl);
+        }
+        if (void *fn = qi(kIdGetDisplayIdByDisplayName)) {
+            hook_nvapi_fn(fn, &hook_GetDisplayIdByDisplayName, real_GetDisplayIdByDisplayName);
+        }
+        if (void *fn = qi(kIdEnumNvidiaDisplayHandle)) {
+            hook_nvapi_fn(fn, &hook_EnumNvidiaDisplayHandle, real_EnumNvidiaDisplayHandle);
+        }
+        if (void *fn = qi(kIdGetAssociatedNvidiaDisplayName)) {
+            hook_nvapi_fn(fn, &hook_GetAssociatedNvidiaDisplayName, real_GetAssociatedNvidiaDisplayName);
+        }
+        if (void *fn = qi(kIdGetGdiPrimaryDisplayId)) {
+            hook_nvapi_fn(fn, &hook_GetGdiPrimaryDisplayId, real_GetGdiPrimaryDisplayId);
         }
     }
 
@@ -342,9 +379,9 @@ void reset_nvapi_hook_state_locked() {
 }
 
 void reset_nvapi_hdr_mode_on_destroy() {
+    std::lock_guard<std::mutex> lock(g_nv_mutex);
     g_nvapi_hdr_mode.store(0, std::memory_order_release);
     g_nvapi_explicit_off.store(false, std::memory_order_release);
-    std::lock_guard<std::mutex> lock(g_nv_mutex);
     std::memset(&g_nv_last_set, 0, sizeof(g_nv_last_set));
     g_nv_last_set_size = 0;
 }

@@ -45,6 +45,7 @@ struct ViewfinderTelemetry {
     reshade::api::color_space swapchain_raw_cs = reshade::api::color_space::unknown;
     bool active = false;
     bool native_hdr_bypass = false;
+    bool native_hdr_preview = false;
     bool sdr_repair_active = false;
     bool swapchain_upgraded = false;
     bool upgraded_srgb_rtv = false;

@@ -100,7 +100,8 @@ cbuffer ViewfinderCB : register(b0) {
     float g_bt_inv_log_rho_hdr;
     float g_neutral_peak;
     float g_neutral_inv_peak_sq;
-    uint2 g_pad;
+    uint g_output_encoding;   // 0=sRGB/SDR, 1=HDR10 PQ BT.2020, 2=scRGB linear BT.709
+    uint g_pad;
 };
 
 static const float3 kLuma709 = float3(0.2126, 0.7152, 0.0722);
@@ -221,11 +222,31 @@ float3 PqToNits(float3 e) {
     return kPqPeakNits * pow(num / den, 1.0 / m1);
 }
 
+float3 NitsToPq(float3 nits) {
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = (2523.0 / 4096.0) * 128.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = (2413.0 / 4096.0) * 32.0;
+    const float c3 = (2392.0 / 4096.0) * 32.0;
+    float3 clamped = clamp(SanitizeFinite3(nits), 0.0, kPqPeakNits);
+    float3 l = clamped / kPqPeakNits;
+    float3 l_m1 = pow(max(l, 0.0), m1);
+    float3 pq = saturate(pow(max((c1 + c2 * l_m1) / (1.0 + c3 * l_m1), 0.0), m2));
+    return (clamped > 0.0) ? pq : float3(0.0, 0.0, 0.0);
+}
+
 float3 Bt2020ToBt709(float3 c) {
     return float3(
         1.6604910 * c.x - 0.5876411 * c.y - 0.0728499 * c.z,
         -0.1245505 * c.x + 1.1328999 * c.y - 0.0083494 * c.z,
         -0.0181508 * c.x - 0.1005789 * c.y + 1.1187297 * c.z);
+}
+
+float3 Bt709ToBt2020(float3 c) {
+    return float3(
+        0.6274039 * c.x + 0.3292830 * c.y + 0.0433131 * c.z,
+        0.0690973 * c.x + 0.9195404 * c.y + 0.0113623 * c.z,
+        0.0163914 * c.x + 0.0880133 * c.y + 0.8955953 * c.z);
 }
 
 float Bt2446aScalar(float nits) {
@@ -402,8 +423,12 @@ float4 PSViewfinderHDR10(float4 pos : SV_Position) : SV_Target {
     float4 src = tSource.Load(int3(int2(pos.xy), 0));
     float3 nits709 = Bt2020ToBt709(PqToNits(src.rgb));
     float3 srgb = RunViewfinderSrgb(nits709, pos);
+    float3 out_rgb = srgb;
+    if (g_output_encoding == 1u) {
+        out_rgb = NitsToPq(Bt709ToBt2020(SrgbToLinear(srgb) * max(g_paper_white_nits, 1.0)));
+    }
     float alpha = IsFiniteF(src.a) ? saturate(src.a) : 1.0;
-    return float4(srgb, alpha);
+    return float4(out_rgb, alpha);
 }
 
 float4 PSViewfinderScRGB(float4 pos : SV_Position) : SV_Target {
@@ -411,8 +436,12 @@ float4 PSViewfinderScRGB(float4 pos : SV_Position) : SV_Target {
     float3 nits709 = SanitizeFinite3(src.rgb) * kScRgbUnitNits;
     float3 srgb = RunViewfinderSrgb(nits709, pos);
     // DWM applies linear to sRGB OETF onto G10_P709 scRGB.
+    float3 out_rgb = SrgbToLinear(srgb);
+    if (g_output_encoding == 2u) {
+        out_rgb *= max(g_paper_white_nits, 1.0) / kScRgbUnitNits;
+    }
     float alpha = IsFiniteF(src.a) ? saturate(src.a) : 1.0;
-    return float4(SrgbToLinear(srgb), alpha);
+    return float4(out_rgb, alpha);
 }
 
 float4 PSViewfinderSdrRepair(float4 pos : SV_Position) : SV_Target {

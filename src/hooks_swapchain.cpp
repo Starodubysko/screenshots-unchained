@@ -31,8 +31,11 @@ std::atomic<uint32_t> g_set_cs_failures{0};
 std::atomic<int32_t> g_last_set_cs_hr{0};
 
 thread_local bool t_own_cs_call = false;
+thread_local bool t_in_game_cs_call = false;
+thread_local int t_outer_game_cs = -1;
 thread_local bool t_own_fs_call = false;
 thread_local bool t_in_fs_window_op = false;
+thread_local bool t_in_fs_passthrough = false;
 
 struct ScopedBoolFlag {
     bool &flag;
@@ -43,9 +46,19 @@ struct ScopedBoolFlag {
     ScopedBoolFlag &operator=(const ScopedBoolFlag &) = delete;
 };
 
+struct ScopedIntValue {
+    int &slot;
+    int prev;
+    ScopedIntValue(int &s, int v) noexcept : slot(s), prev(s) { slot = v; }
+    ~ScopedIntValue() noexcept { slot = prev; }
+    ScopedIntValue(const ScopedIntValue &) = delete;
+    ScopedIntValue &operator=(const ScopedIntValue &) = delete;
+};
+
 struct SwapchainColorState {
     int game_cs = -1;
     int actual_dwm_label = -1;
+    int failed_dwm_label = -1;
     bool saw_reshade_hdr = false;
     bool ever_declared_scrgb = false;
 };
@@ -102,6 +115,8 @@ std::unordered_set<IDXGISwapChain *> g_fs_passive_set;
 std::unordered_set<IDXGISwapChain *> g_fs_loop_blocked;
 std::unordered_set<IDXGISwapChain *> g_fs_flip_blocked;
 std::unordered_set<HWND> g_startup_fs_hwnds;
+std::atomic<bool> g_startup_fs_nonempty{false};
+std::atomic<bool> g_initial_metrics_probed{false};
 std::atomic<bool> g_fs_loop_blocked_active{false};
 std::atomic<bool> g_fs_flip_blocked_active{false};
 std::atomic<bool> g_fs_guard_sets_nonempty{false};
@@ -134,7 +149,7 @@ void clear_guard_sets_locked() {
 std::mutex g_watch_factory_mutex;
 IDXGIFactory1 *g_watch_factory = nullptr;
 
-IDXGIFactory1 *create_fresh_dxgi_factory();
+IDXGIFactory1 *create_fresh_dxgi_factory(bool allow_load_library = false);
 
 bool want_srgb_viewfinder() {
     return !is_native_hdr_display() && !get_hot_settings().debug_bypass_viewfinder;
@@ -179,9 +194,31 @@ HRESULT handle_set_color_space1(
     if (t_own_cs_call) {
         return orig ? orig(self, cs) : E_FAIL;
     }
-    g_set_cs_calls.fetch_add(1u, std::memory_order_relaxed);
 
     IDXGISwapChain *const key = static_cast<IDXGISwapChain *>(self);
+    if (t_in_game_cs_call) {
+        // Nested proxy forwarding into a hooked inner vtable: record the outer game color space
+        // without re-rewriting cs, clobbering global state or double-counting calls.
+        const int outer_cs = t_outer_game_cs;
+        if (outer_cs != -1) {
+            std::lock_guard<std::mutex> lock(g_cs_mutex);
+            auto &st = g_sc_states[key];
+            st.game_cs = outer_cs;
+            if (outer_cs == static_cast<int>(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)) {
+                st.ever_declared_scrgb = true;
+            }
+        }
+        const HRESULT hr = orig ? orig(self, cs) : E_FAIL;
+        if (SUCCEEDED(hr)) {
+            std::lock_guard<std::mutex> lock(g_cs_mutex);
+            auto &st = g_sc_states[key];
+            st.actual_dwm_label = static_cast<int>(cs);
+            st.failed_dwm_label = -1;
+        }
+        return hr;
+    }
+
+    g_set_cs_calls.fetch_add(1u, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(g_cs_mutex);
         auto &st = g_sc_states[key];
@@ -192,11 +229,18 @@ HRESULT handle_set_color_space1(
     }
     g_game_color_space.store(static_cast<int>(cs), std::memory_order_relaxed);
     const DXGI_COLOR_SPACE_TYPE real_cs = actual_label_for(cs);
-    HRESULT hr = orig ? orig(self, real_cs) : E_FAIL;
+    HRESULT hr = E_FAIL;
+    {
+        ScopedBoolFlag reenter_guard(t_in_game_cs_call);
+        ScopedIntValue outer_guard(t_outer_game_cs, static_cast<int>(cs));
+        hr = orig ? orig(self, real_cs) : E_FAIL;
+    }
     if (SUCCEEDED(hr)) {
         {
             std::lock_guard<std::mutex> lock(g_cs_mutex);
-            g_sc_states[key].actual_dwm_label = static_cast<int>(real_cs);
+            auto &st = g_sc_states[key];
+            st.actual_dwm_label = static_cast<int>(real_cs);
+            st.failed_dwm_label = -1;
         }
         g_actual_dwm_label.store(static_cast<int>(real_cs), std::memory_order_relaxed);
     } else {
@@ -484,9 +528,19 @@ HRESULT handle_set_fullscreen_state(
     if (t_in_fs_window_op) {
         return S_OK;
     }
+    if (t_in_fs_passthrough) {
+        return orig ? orig(self, fullscreen, target) : E_FAIL;
+    }
     if (self == nullptr) {
         return orig ? orig(self, fullscreen, target) : E_INVALIDARG;
     }
+    auto call_orig = [&](BOOL fs, IDXGIOutput *out) -> HRESULT {
+        if (orig == nullptr) {
+            return E_FAIL;
+        }
+        ScopedBoolFlag pass_guard(t_in_fs_passthrough);
+        return orig(self, fs, out);
+    };
 
     const HotSettings s = get_hot_settings();
     const bool flip_upgraded = is_native_swapchain_flip_upgraded(self);
@@ -530,7 +584,7 @@ HRESULT handle_set_fullscreen_state(
                 bailout_state.bailout_width, bailout_state.bailout_height);
     }
     if (loop_blocked) {
-        return orig ? orig(self, fullscreen, target) : E_FAIL;
+        return call_orig(fullscreen, target);
     }
     if (flip_blocked) {
         if (fullscreen != FALSE) {
@@ -543,7 +597,7 @@ HRESULT handle_set_fullscreen_state(
             gfs_hr = self->GetFullscreenState(&real_fs, nullptr);
         }
         if (SUCCEEDED(gfs_hr) && real_fs && orig != nullptr) {
-            return orig(self, FALSE, nullptr);
+            return call_orig(FALSE, nullptr);
         }
         return S_OK;
     }
@@ -552,14 +606,14 @@ HRESULT handle_set_fullscreen_state(
     // Flip-promoted swapchains cannot safely enter native exclusive fullscreen under legacy BitBlt call order.
     const bool force_flip_borderless = flip_upgraded && (fullscreen != FALSE);
     if (!want_emulate && !emulating && !force_flip_borderless) {
-        return orig ? orig(self, fullscreen, target) : E_FAIL;
+        return call_orig(fullscreen, target);
     }
     DXGI_SWAP_CHAIN_DESC desc = {};
     if (FAILED(self->GetDesc(&desc)) || desc.OutputWindow == nullptr) {
         if (force_flip_borderless) {
             return S_OK;
         }
-        return orig ? orig(self, fullscreen, target) : E_FAIL;
+        return call_orig(fullscreen, target);
     }
     const HWND hwnd = desc.OutputWindow;
 
@@ -569,7 +623,7 @@ HRESULT handle_set_fullscreen_state(
                 if (flip_upgraded) {
                     return S_OK;
                 }
-                return orig ? orig(self, fullscreen, target) : E_FAIL;
+                return call_orig(fullscreen, target);
             }
             return S_OK;
         }
@@ -587,7 +641,7 @@ HRESULT handle_set_fullscreen_state(
         if (prev_state.hwnd != nullptr) {
             restore_borderless_window(hwnd, prev_state);
         }
-        return orig ? orig(self, fullscreen, target) : E_FAIL;
+        return call_orig(fullscreen, target);
     }
 
     EmulatedFullscreen state;
@@ -619,7 +673,7 @@ HRESULT handle_set_fullscreen_state(
         gfs_hr = self->GetFullscreenState(&real_fs, nullptr);
     }
     if (SUCCEEDED(gfs_hr) && real_fs && orig != nullptr) {
-        return orig(self, FALSE, nullptr);
+        return call_orig(FALSE, nullptr);
     }
     return S_OK;
 }
@@ -697,55 +751,98 @@ HRESULT STDMETHODCALLTYPE thunk_GetContainingOutput(IDXGISwapChain *self, IDXGIO
     return handle_get_containing_output(g_real_get_output[Slot].load(std::memory_order_acquire), self, output);
 }
 
-struct SlotInstallRecord {
+struct SlotPrepareRecord {
     void *target = nullptr;
     size_t slot = 0;
-    bool installed = false;
+    bool created = false;
+    bool reused_disabled = false;
+    bool enabled_now = false;
+    bool newly_installed = false;
+    size_t *next_slot_ptr = nullptr;
+    void (*clear_real_slot)(size_t) = nullptr;
 };
 
 template <typename PfnType, typename ThunkFn>
-bool install_slot_hook_locked(
+bool prepare_slot_hook_locked(
     void *target,
     size_t &next_slot,
     std::array<std::atomic<PfnType>, kMaxVtableSlots> &real_slots,
     const std::array<ThunkFn, kMaxVtableSlots> &thunks,
-    SlotInstallRecord &out_rec) {
+    void (*clear_real_slot)(size_t),
+    SlotPrepareRecord &out_rec) {
     out_rec = {};
     if (target == nullptr || is_hooks_removing()) {
         return false;
     }
     if (is_target_hooked_locked(target)) {
-        return try_reuse_existing_hook_locked(target);
+        out_rec.target = target;
+        out_rec.reused_disabled = is_target_disabled_locked(target);
+        return true;
     }
     if (next_slot >= kMaxVtableSlots) {
         return false;
     }
     const size_t slot = next_slot;
-    bool newly_installed = false;
-    if (!install_hook_atomic_locked(target, thunks[slot], real_slots[slot], &newly_installed)) {
+    PfnType orig = nullptr;
+    const MH_STATUS cr = MH_CreateHook(
+        target,
+        reinterpret_cast<void *>(thunks[slot]),
+        reinterpret_cast<void **>(&orig));
+    if (cr != MH_OK) {
+        record_mh_error(cr);
         return false;
     }
+    // Publish trampoline before phase-2 enable so concurrent callers never read nullptr.
+    real_slots[slot].store(orig, std::memory_order_release);
     ++next_slot;
-    out_rec = {target, slot, newly_installed};
+    out_rec = {target, slot, true, false, false, false, &next_slot, clear_real_slot};
     return true;
 }
 
-template <typename PfnType>
-void rollback_slot_hook_locked(
-    const SlotInstallRecord &rec,
-    size_t &next_slot,
-    std::array<std::atomic<PfnType>, kMaxVtableSlots> &real_slots) {
-    if (!rec.installed || rec.target == nullptr) {
-        return;
+void rollback_slot_group_locked(SlotPrepareRecord *recs, size_t count) {
+    for (size_t i = count; i > 0; --i) {
+        const SlotPrepareRecord &rec = recs[i - 1u];
+        if (rec.target == nullptr) {
+            continue;
+        }
+        if (rec.enabled_now) {
+            // Keep trampoline intact once enabled because in-flight detours cannot be drained under g_hook_mutex.
+            MH_DisableHook(rec.target);
+            mark_target_disabled_locked(rec.target);
+        } else if (rec.created) {
+            MH_RemoveHook(rec.target);
+            if (rec.clear_real_slot != nullptr) {
+                rec.clear_real_slot(rec.slot);
+            }
+            if (rec.next_slot_ptr != nullptr && *rec.next_slot_ptr == rec.slot + 1u) {
+                --(*rec.next_slot_ptr);
+            }
+        }
     }
-    if (unregister_hook_target_locked(rec.target)) {
-        MH_DisableHook(rec.target);
-        MH_RemoveHook(rec.target);
+}
+
+bool enable_slot_group_locked(SlotPrepareRecord *recs, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        SlotPrepareRecord &rec = recs[i];
+        if (rec.created) {
+            const MH_STATUS en = MH_EnableHook(rec.target);
+            if (en != MH_OK) {
+                record_mh_error(en);
+                rollback_slot_group_locked(recs, count);
+                return false;
+            }
+            register_hook_target_locked(rec.target);
+            rec.enabled_now = true;
+            rec.newly_installed = true;
+        } else if (rec.reused_disabled) {
+            if (!try_reuse_existing_hook_locked(rec.target)) {
+                rollback_slot_group_locked(recs, count);
+                return false;
+            }
+            rec.enabled_now = true;
+        }
     }
-    real_slots[rec.slot].store(nullptr, std::memory_order_release);
-    if (next_slot == rec.slot + 1u) {
-        --next_slot;
-    }
+    return true;
 }
 
 void install_swapchain_hooks(IDXGISwapChain *native) {
@@ -811,39 +908,55 @@ void install_swapchain_hooks(IDXGISwapChain *native) {
         vtbl_count_snapshot = g_swapchain_vtbl_count.load(std::memory_order_relaxed);
 
         if (vtbl != nullptr) {
-            SlotInstallRecord r1, r2, r3;
-            const bool ok1 = install_slot_hook_locked(fn_set_fs, g_next_set_fs_slot, g_real_set_fs, kSetFsThunks, r1);
-            const bool ok2 = ok1 && install_slot_hook_locked(fn_get_fs, g_next_get_fs_slot, g_real_get_fs, kGetFsThunks, r2);
-            const bool ok3 = ok2 && install_slot_hook_locked(fn_resize_target, g_next_resize_target_slot, g_real_resize_target, kResizeTargetThunks, r3);
-            if (ok3) {
+            SlotPrepareRecord fs_recs[3]{};
+            const bool prep_fs =
+                prepare_slot_hook_locked(
+                    fn_set_fs, g_next_set_fs_slot, g_real_set_fs, kSetFsThunks,
+                    +[](size_t s) { g_real_set_fs[s].store(nullptr, std::memory_order_release); }, fs_recs[0]) &&
+                prepare_slot_hook_locked(
+                    fn_get_fs, g_next_get_fs_slot, g_real_get_fs, kGetFsThunks,
+                    +[](size_t s) { g_real_get_fs[s].store(nullptr, std::memory_order_release); }, fs_recs[1]) &&
+                prepare_slot_hook_locked(
+                    fn_resize_target, g_next_resize_target_slot, g_real_resize_target, kResizeTargetThunks,
+                    +[](size_t s) { g_real_resize_target[s].store(nullptr, std::memory_order_release); }, fs_recs[2]);
+            if (prep_fs && enable_slot_group_locked(fs_recs, 3u)) {
                 log_fs = !g_swapchain_fs_hooked.exchange(true, std::memory_order_acq_rel);
-            } else {
-                rollback_slot_hook_locked(r3, g_next_resize_target_slot, g_real_resize_target);
-                rollback_slot_hook_locked(r2, g_next_get_fs_slot, g_real_get_fs);
-                rollback_slot_hook_locked(r1, g_next_set_fs_slot, g_real_set_fs);
+            } else if (!prep_fs) {
+                rollback_slot_group_locked(fs_recs, 3u);
             }
 
-            SlotInstallRecord r_out;
-            if (install_slot_hook_locked(fn_get_output, g_next_get_output_slot, g_real_get_output, kGetOutputThunks, r_out)) {
+            SlotPrepareRecord out_rec{};
+            if (prepare_slot_hook_locked(
+                    fn_get_output, g_next_get_output_slot, g_real_get_output, kGetOutputThunks,
+                    +[](size_t s) { g_real_get_output[s].store(nullptr, std::memory_order_release); }, out_rec) &&
+                enable_slot_group_locked(&out_rec, 1u)) {
                 log_out = !g_swapchain_output_hooked.exchange(true, std::memory_order_acq_rel);
             }
         }
 
         if (check_fn != nullptr && set_fn != nullptr) {
-            SlotInstallRecord c1, c2;
-            const bool ok_c1 = install_slot_hook_locked(check_fn, g_next_check_cs_slot, g_real_check_cs, kCheckCsThunks, c1);
-            const bool ok_c2 = ok_c1 && install_slot_hook_locked(set_fn, g_next_set_cs_slot, g_real_set_cs, kSetCsThunks, c2);
-            if (ok_c2) {
+            SlotPrepareRecord cs_recs[2]{};
+            const bool prep_cs =
+                prepare_slot_hook_locked(
+                    check_fn, g_next_check_cs_slot, g_real_check_cs, kCheckCsThunks,
+                    +[](size_t s) { g_real_check_cs[s].store(nullptr, std::memory_order_release); }, cs_recs[0]) &&
+                prepare_slot_hook_locked(
+                    set_fn, g_next_set_cs_slot, g_real_set_cs, kSetCsThunks,
+                    +[](size_t s) { g_real_set_cs[s].store(nullptr, std::memory_order_release); }, cs_recs[1]);
+            if (prep_cs && enable_slot_group_locked(cs_recs, 2u)) {
                 if (!g_swapchain_cs_hooked.exchange(true, std::memory_order_acq_rel)) {
                     log_cs_first = true;
-                } else if (c2.installed) {
+                } else if (cs_recs[1].newly_installed) {
                     log_cs_extra = true;
                 }
-            } else {
-                rollback_slot_hook_locked(c2, g_next_set_cs_slot, g_real_set_cs);
-                rollback_slot_hook_locked(c1, g_next_check_cs_slot, g_real_check_cs);
+            } else if (!prep_cs) {
+                rollback_slot_group_locked(cs_recs, 2u);
             }
         }
+    }
+
+    if (has_active_hooks()) {
+        pin_self_module();
     }
 
     if (log_fs) {
@@ -880,8 +993,8 @@ void poll_output_metrics(IDXGIFactory1 *factory, HWND hwnd, bool log_change) {
     }
 }
 
-IDXGIFactory1 *create_fresh_dxgi_factory() {
-    HMODULE dxgi = resolve_sys_dxgi(false);
+IDXGIFactory1 *create_fresh_dxgi_factory(bool allow_load_library) {
+    HMODULE dxgi = resolve_sys_dxgi(allow_load_library);
     if (dxgi == nullptr) {
         return nullptr;
     }
@@ -949,6 +1062,7 @@ void clear_swapchain_hook_flags_locked() {
 }
 
 void reset_swapchain_hook_state_locked() {
+    g_initial_metrics_probed.store(false, std::memory_order_release);
     g_seen_sc_vtbls.clear();
     g_swapchain_vtbl_count.store(0, std::memory_order_relaxed);
     for (auto &a : g_real_check_cs) a.store(nullptr, std::memory_order_release);
@@ -982,6 +1096,7 @@ void release_swapchain_runtime_state() {
         g_fs_loop_blocked.clear();
         g_fs_flip_blocked.clear();
         g_startup_fs_hwnds.clear();
+        g_startup_fs_nonempty.store(false, std::memory_order_release);
         refresh_fs_flags_locked();
     }
     for (IDXGIOutput *out : outputs_to_release) {
@@ -993,6 +1108,44 @@ void release_swapchain_runtime_state() {
     }
     g_game_color_space.store(-1, std::memory_order_relaxed);
     g_actual_dwm_label.store(-1, std::memory_order_relaxed);
+}
+
+void probe_initial_display_metrics(bool allow_load_library) {
+    if (g_initial_metrics_probed.load(std::memory_order_acquire)) {
+        return;
+    }
+    IDXGIFactory1 *factory = create_fresh_dxgi_factory(allow_load_library);
+    if (factory == nullptr) {
+        return;
+    }
+    refresh_adapter_topology_from_factory(factory);
+    const HMONITOR primary_mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    IDXGIOutput *out = output_for_monitor(factory, primary_mon);
+    if (out == nullptr) {
+        for (UINT a = 0; out == nullptr; ++a) {
+            IDXGIAdapter1 *adapter = nullptr;
+            if (FAILED(factory->EnumAdapters1(a, &adapter)) || adapter == nullptr) {
+                break;
+            }
+            if (FAILED(adapter->EnumOutputs(0, &out))) {
+                out = nullptr;
+            }
+            adapter->Release();
+        }
+    }
+    if (out != nullptr) {
+        IDXGIOutput6 *out6 = nullptr;
+        if (SUCCEEDED(out->QueryInterface(__uuidof(IDXGIOutput6), reinterpret_cast<void **>(&out6))) && out6 != nullptr) {
+            DXGI_OUTPUT_DESC1 real_desc{};
+            if (SUCCEEDED(call_real_get_desc1(out6, &real_desc))) {
+                update_real_display_metrics(real_desc, false);
+                g_initial_metrics_probed.store(true, std::memory_order_release);
+            }
+            out6->Release();
+        }
+        out->Release();
+    }
+    factory->Release();
 }
 
 void fill_swapchain_telemetry(HookTelemetry &out) {
@@ -1028,23 +1181,47 @@ bool on_display_create_swapchain(reshade::api::device_api api, reshade::api::swa
         api != reshade::api::device_api::d3d12) {
         return false;
     }
+    auto clear_startup_fs = [&]() {
+        if (hwnd == nullptr || !hooks::g_startup_fs_nonempty.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(hooks::g_fs_mutex);
+        hooks::g_startup_fs_hwnds.erase(static_cast<HWND>(hwnd));
+        hooks::g_startup_fs_nonempty.store(!hooks::g_startup_fs_hwnds.empty(), std::memory_order_release);
+    };
     if (desc.back_buffer.texture.samples > 1 || hwnd == nullptr) {
+        clear_startup_fs();
         return false;
     }
     uint32_t eff_w = desc.back_buffer.texture.width;
     uint32_t eff_h = desc.back_buffer.texture.height;
-    if (eff_w == 0 && eff_h == 0) {
+    if (eff_w == 0 || eff_h == 0) {
         RECT rc{};
         if (GetClientRect(static_cast<HWND>(hwnd), &rc) && rc.right > rc.left && rc.bottom > rc.top) {
-            eff_w = static_cast<uint32_t>(rc.right - rc.left);
-            eff_h = static_cast<uint32_t>(rc.bottom - rc.top);
+            if (eff_w == 0) {
+                eff_w = static_cast<uint32_t>(rc.right - rc.left);
+            }
+            if (eff_h == 0) {
+                eff_h = static_cast<uint32_t>(rc.bottom - rc.top);
+            }
         }
     }
     if (eff_w < 320 || eff_h < 240) {
+        clear_startup_fs();
         return false;
     }
     ensure_settings_loaded(nullptr);
-    if (is_native_hdr_display() || !get_hot_settings().borderless_fullscreen || !desc.fullscreen_state) {
+    if (!desc.fullscreen_state || !get_hot_settings().borderless_fullscreen) {
+        clear_startup_fs();
+        return false;
+    }
+    // Refresh metrics on the target window monitor so native HDR secondary monitors are not stripped to windowed.
+    if (IDXGIFactory1 *factory = hooks::create_fresh_dxgi_factory(false)) {
+        hooks::poll_output_metrics(factory, static_cast<HWND>(hwnd), false);
+        factory->Release();
+    }
+    if (is_native_hdr_display()) {
+        clear_startup_fs();
         return false;
     }
     desc.fullscreen_state = false;
@@ -1059,6 +1236,7 @@ bool on_display_create_swapchain(reshade::api::device_api api, reshade::api::swa
             }
         }
         hooks::g_startup_fs_hwnds.insert(static_cast<HWND>(hwnd));
+        hooks::g_startup_fs_nonempty.store(true, std::memory_order_release);
     }
     return true;
 }
@@ -1074,6 +1252,7 @@ void clear_swapchain_game_colorspace(reshade::api::swapchain *sc) {
         st.game_cs = -1;
         st.saw_reshade_hdr = false;
         st.actual_dwm_label = -1;
+        st.failed_dwm_label = -1;
     }
     hooks::g_game_color_space.store(0, std::memory_order_relaxed);
     hooks::g_actual_dwm_label.store(-1, std::memory_order_relaxed);
@@ -1175,6 +1354,7 @@ void on_display_init_swapchain(reshade::api::swapchain *sc, bool resize) {
         std::lock_guard<std::mutex> lock(hooks::g_cs_mutex);
         auto &st = hooks::g_sc_states[native];
         st.actual_dwm_label = -1;
+        st.failed_dwm_label = -1;
         if (!resize || non_hdr_resize) {
             st.game_cs = resize ? 0 : -1;
             st.saw_reshade_hdr = false;
@@ -1259,18 +1439,21 @@ void on_display_init_swapchain(reshade::api::swapchain *sc, bool resize) {
                 factory->Release();
             }
 
-            bool startup_fs = false;
-            bool loop_blocked = false;
-            bool flip_blocked = false;
-            {
-                std::lock_guard<std::mutex> lock(hooks::g_fs_mutex);
-                startup_fs = hooks::g_startup_fs_hwnds.erase(desc.OutputWindow) > 0;
-                loop_blocked = hooks::g_fs_loop_blocked.count(native) != 0;
-                flip_blocked = hooks::g_fs_flip_blocked.count(native) != 0;
-            }
-            if (startup_fs && !loop_blocked && !flip_blocked &&
-                !is_native_hdr_display() && get_hot_settings().borderless_fullscreen) {
-                hooks::save_and_enter_borderless(native, desc.OutputWindow, nullptr, true);
+            if (!resize) {
+                bool startup_fs = false;
+                bool loop_blocked = false;
+                bool flip_blocked = false;
+                {
+                    std::lock_guard<std::mutex> lock(hooks::g_fs_mutex);
+                    startup_fs = hooks::g_startup_fs_hwnds.erase(desc.OutputWindow) > 0;
+                    hooks::g_startup_fs_nonempty.store(!hooks::g_startup_fs_hwnds.empty(), std::memory_order_release);
+                    loop_blocked = hooks::g_fs_loop_blocked.count(native) != 0;
+                    flip_blocked = hooks::g_fs_flip_blocked.count(native) != 0;
+                }
+                if (startup_fs && !loop_blocked && !flip_blocked &&
+                    !is_native_hdr_display() && get_hot_settings().borderless_fullscreen) {
+                    hooks::save_and_enter_borderless(native, desc.OutputWindow, nullptr, true);
+                }
             }
         }
     }
@@ -1287,8 +1470,8 @@ void on_display_destroy_swapchain(reshade::api::swapchain *sc, bool resize) {
     bool empty_sc = false;
     {
         std::lock_guard<std::mutex> lock(hooks::g_cs_mutex);
-        hooks::g_sc_states.erase(native);
-        empty_sc = hooks::g_sc_states.empty();
+        const bool erased = hooks::g_sc_states.erase(native) > 0;
+        empty_sc = erased && hooks::g_sc_states.empty();
     }
     if (empty_sc) {
         hooks::reset_nvapi_hdr_mode_on_destroy();
@@ -1398,11 +1581,13 @@ void sync_swapchain_colorspace(
                                sc_cs == reshade::api::color_space::scrgb);
 
     int cur_dwm = -1;
+    int cur_failed_dwm = -1;
     bool cur_ever_scrgb = false;
     {
         std::lock_guard<std::mutex> lock(hooks::g_cs_mutex);
         auto &st = hooks::g_sc_states[native];
         cur_dwm = st.actual_dwm_label;
+        cur_failed_dwm = st.failed_dwm_label;
         cur_ever_scrgb = st.ever_declared_scrgb;
     }
 
@@ -1422,6 +1607,7 @@ void sync_swapchain_colorspace(
                     std::lock_guard<std::mutex> lock(hooks::g_cs_mutex);
                     auto &st = hooks::g_sc_states[native];
                     st.actual_dwm_label = static_cast<int>(want);
+                    st.failed_dwm_label = -1;
                     if (want == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
                         st.ever_declared_scrgb = true;
                     }
@@ -1431,6 +1617,10 @@ void sync_swapchain_colorspace(
             }
             hooks::g_set_cs_failures.fetch_add(1u, std::memory_order_relaxed);
             hooks::g_last_set_cs_hr.store(static_cast<int32_t>(hr), std::memory_order_relaxed);
+        }
+        {
+            std::lock_guard<std::mutex> lock(hooks::g_cs_mutex);
+            hooks::g_sc_states[native].failed_dwm_label = static_cast<int>(want);
         }
         return false;
     };
@@ -1453,7 +1643,9 @@ void sync_swapchain_colorspace(
         }
     }
 
-    if (desired != DXGI_COLOR_SPACE_CUSTOM && cur_dwm != static_cast<int>(desired)) {
+    if (desired != DXGI_COLOR_SPACE_CUSTOM &&
+        cur_dwm != static_cast<int>(desired) &&
+        cur_failed_dwm != static_cast<int>(desired)) {
         if (color_kind == SourceColorKind::Srgb) {
             std::lock_guard<std::mutex> lock(hooks::g_cs_mutex);
             auto it = hooks::g_sc_states.find(native);

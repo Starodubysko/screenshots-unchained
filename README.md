@@ -10,8 +10,8 @@ HDR monitors. Unlocking HDR rendering on SDR displays and upgrading 8-bit
 DirectX 11 games to 10-bit or FP16 preserves highlight, shadow and wide-gamut
 detail for ReShade shader stacks and external post-processing, while a live
 tone-mapped viewfinder keeps gameplay looking normal. On physical HDR monitors,
-it leaves the display signal untouched and saves HDR files with optional SDR
-copies.
+it leaves the display signal untouched by default and saves HDR files with
+optional SDR copies.
 
 https://github.com/user-attachments/assets/50a114ad-a176-4486-8c19-f6ca4996d443
 
@@ -64,15 +64,15 @@ still clip or distort HDR values. Captures save the raw HDR frame plus a
 tone-mapped **SDR Copy**, defaulting to `8-bit` `PNG`, before the live
 viewfinder runs. **Curve** (**Neutral** default, **BT.2446A** or **AgX**),
 **Exposure** from `-4` to `+4 EV` in `1/3`-stop steps and **Reference White**
-from `80` to `400` nits, defaulting to `203`, adjust only the SDR preview
-and SDR exports without altering HDR files.
+under **Advanced** (`80` to `400` nits, `203` default) adjust only the SDR
+preview and SDR exports without altering HDR files.
 - **Borderless Fullscreen.** Under **Advanced**, converts exclusive-fullscreen
 requests into a borderless window on SDR displays so Windows does not drop
 spoofed HDR. Running games in native Borderless Window mode is still
 recommended for D3D11 swapchain upgrades, non-native resolutions and
 hotsampling.
-- **Inspection Overlays.** Under **Advanced**, **Inspection** defaults to
-**Normal** and adds exposure and gamut previews: **EL Zone** maps stops from
+- **Inspection Overlays.** **Inspection** starts in **Normal** each session and
+adds exposure and gamut previews above **Advanced**: **EL Zone** maps stops from
 `18%` middle gray, **Zebra** marks SDR peak clipping and **Gamut** highlights
 colors outside Rec.709. Overlays and ReShade menus stay out of saved files.
 - **D3D11 8-Bit Swapchain Upgrade.** For DirectX 11 SDR games, **Swapchain**
@@ -89,14 +89,17 @@ dithering to the 8-bit display output. Set **Off** to keep native 8-bit.
 </picture>
 
 - **Native HDR Bypass.** Detects physical HDR output, skips spoofing and
-viewfinder passes and reads monitor peak brightness for HDR metadata.
+viewfinder passes by default and reads monitor peak brightness for HDR metadata.
+- **Live SDR Preview.** On DirectX 11 and 12, **Live SDR Preview** shows
+tone-mapped SDR output and **Inspection** overlays on native HDR monitors for
+the current session without altering HDR captures.
 - **Screenshot Capture.** Captures frames before ReShade menus draw and encodes
 files on worker threads without freezing gameplay.
 - **HDR Metadata and SDR Copies.** Embeds standard HDR10 color and brightness
 metadata in `PNG` and `JPEG XL` files so browsers, viewers and editors
-recognize HDR automatically, and writes linear `FP16` scene color with `203`
-nits mapped to `1` in `OpenEXR`. **SDR Copy** defaults to **Off** and can save
-an `8-bit`, `12-bit` or `16-bit` tone-mapped `PNG` or `JXL` alongside each HDR
+recognize HDR automatically, and writes linear `FP16` HDR with `203` nits
+mapped to `1` in `OpenEXR`. **SDR Copy** defaults to **Off** and can save an
+`8-bit`, `12-bit` or `16-bit` tone-mapped `PNG` or `JXL` alongside each HDR
 capture for sharing.
 
 ## Formats and Compatibility
@@ -105,13 +108,13 @@ capture for sharing.
 | :--- | :--- | :--- | :--- |
 | **PNG** (`.png`) | Default lossless format with broad app and browser support | `8` or `16-bit` SDR; `16-bit` HDR PQ | Automatic HDR10 metadata |
 | **JPEG XL** (`.jxl`) | `16-bit PNG` quality at a fraction of the file size | `8`, `10` or `12-bit` SDR; `10` or `16-bit` HDR PQ | **Lossless**, **Balanced** (default) or **Compact** |
-| **OpenEXR** (`.exr`) | Linear HDR scene color and float depth for external grading | `FP16` linear HDR | **Rec.2020** (default), **Rec.709** or **ACEScg**; **PIZ** (default), **ZIP** or **PXR24**; embedded `Z` |
+| **OpenEXR** (`.exr`) | Linear FP16 output and float depth for compositing and grading | `FP16` linear SDR or HDR | **Rec.2020** (default), **Rec.709** or **ACEScg**; **PIZ** (default), **ZIP** or **PXR24**; embedded `Z` |
 
 | API | Capabilities |
 | :--- | :--- |
 | **D3D12** | HDR spoofing, frame-generation support, live SDR viewfinder, **Depth Map** and screenshot capture |
 | **D3D11** | HDR spoofing, live SDR viewfinder, `10-bit` or `FP16` **Swapchain** upgrade, **Depth Map** and screenshot capture |
-| **Vulkan / D3D10 / OpenGL** | Screenshot capture in `PNG`, `JPEG XL` and HDR `OpenEXR` |
+| **Vulkan / D3D10 / OpenGL** | Screenshot capture in `PNG`, `JPEG XL` and `OpenEXR` |
 
 - **Bit-Depth Parity.** `16-bit PNG` matches `12-bit JXL`, as well as `10-bit`
 `JXL` on `RGB10A2` passthrough, in visual quality. `PNG` uses 16-bit because
@@ -121,14 +124,21 @@ conversion runs in float and loses shadow precision at 10-bit.
 - **8-Bit Dithering.** Quantizing `10-bit`, `FP16` or HDR frames to `8-bit`
 turns smooth gradients into visible steps, so `8-bit` exports apply blue-noise
 dithering on step-down while saving native 8-bit SDR buffers untouched.
+- **SDR OpenEXR.** In SDR mode, `OpenEXR` linearizes display-referred `8-bit`
+and `10-bit` buffers to `FP16` without adding HDR highlight headroom. It keeps
+`FP16` swapchain shader headroom with `203` nits mapped to `1` and embeds float
+`Z` depth in the same file when **Depth Map** is on.
 - **Depth Map.** On DirectX 11 and 12, **Depth Map** captures linear depth
-from ReShade's **Generic Depth** add-on; verify alignment with
-`DisplayDepth.fx`. `OpenEXR` embeds a 32-bit float `Z` channel rounded to
-24-bit precision, where **PXR24** keeps RGB lossless with the smallest depth
-files, while `PNG` and `JPEG XL` save a companion 16-bit linear grayscale
-`*_depth.png`. Games write raw depth without antialiasing and often dither
-alpha cutouts, so depth edges look rougher than TAA or upscaled color.
-Supersample and downsample after post-processing for clean edges.
+from ReShade's **Generic Depth** add-on and shows live buffer status in the UI;
+verify alignment with `DisplayDepth.fx`. If depth is unavailable, turn off
+in-game MSAA, check **Generic Depth** in ReShade's **Add-ons** tab and keep
+effects on or set `[DEPTH] DepthCopyBeforeClears=1` in `ReShade.ini`. `OpenEXR`
+embeds a 32-bit float `Z` channel rounded to 24-bit precision, where **PXR24**
+keeps RGB lossless with the smallest depth files, while `PNG` and `JPEG XL`
+save a companion 16-bit linear grayscale `*_depth.png`. Games write raw depth
+without antialiasing and often dither alpha cutouts, so depth edges look
+rougher than TAA or upscaled color. Supersample and downsample after
+post-processing for clean edges.
 
 ![HDR OpenEXR, linear depth map and depth-masked bokeh with relighting](https://github.com/user-attachments/assets/32de1deb-95b2-4bea-bad9-d36b72ce5c9f)
 

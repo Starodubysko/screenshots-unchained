@@ -275,14 +275,11 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID lpvReserved) {
         }
         shutdown_capture_worker();
         if (was_reshade_alive) {
-            reshade::unregister_event<reshade::addon_event::reshade_begin_effects>(on_viewfinder_begin_effects);
             reshade::unregister_addon(module);
         }
         // Never invoke MH_DisableHook/SuspendThread under the OS loader lock if hooks remain active;
-        // pin the module instead so live detours cannot trap on unmapped pages.
-        if (has_active_hooks()) {
-            pin_self_module();
-        } else if (g_mh_initialized.exchange(false, std::memory_order_acq_rel)) {
+        // active hooks already pinned the module before FreeLibrary could reach detach.
+        if (!has_active_hooks() && g_mh_initialized.exchange(false, std::memory_order_acq_rel)) {
             MH_Uninitialize();
         }
         break;

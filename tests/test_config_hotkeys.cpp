@@ -22,6 +22,11 @@ void run_config_hotkey_tests() {
     check(def.capture_vk == 0x2C && !def.capture_ctrl && !def.capture_shift &&
           def.capture_alt_mode == CaptureAltMode::Right,
           "Default shortcut is Right Alt + Print Screen");
+    check(def.viewfinder_mode == ViewfinderMode::Normal && !def.native_hdr_preview,
+          "Session-only viewfinder_mode and native_hdr_preview default to Normal/false");
+    check(format_hotkey(0, false, false, CaptureAltMode::Off) == "None" &&
+          format_hotkey(0, true, true, CaptureAltMode::Right) == "None",
+          "format_hotkey formats vk == 0 as None");
     check(format_hotkey(def.capture_vk, def.capture_ctrl, def.capture_shift, def.capture_alt_mode) == "Right Alt + Print Screen",
           "format_hotkey formats Right Alt + Print Screen");
     check(format_hotkey('S', true, false, CaptureAltMode::Off) == "Ctrl + S",
@@ -196,6 +201,19 @@ void run_config_hotkey_tests() {
               "Bare Home conflicts with Home overlay key");
         check(!hotkey_conflicts_with_reshade_overlay(s_bare_home, ReShadeKeyBinding{}, false),
               "Unbound ReShade overlay key (0,0,0,0) never conflicts");
+        const ReShadeKeyBinding rs_prtsc{0x2Cu, false, false, false};
+        check(!hotkey_conflicts_with_reshade_overlay(def, rs_prtsc, true),
+              "Right Alt + Print Screen does not match bare Print Screen when ForceShortcutModifiers is on");
+        check(hotkey_conflicts_with_reshade_overlay(def, rs_prtsc, false),
+              "Right Alt + Print Screen matches bare Print Screen when ForceShortcutModifiers is off");
+        const ReShadeKeyBinding rs_ctrl_prtsc{0x2Cu, true, false, false};
+        check(!hotkey_conflicts_with_reshade_overlay(def, rs_ctrl_prtsc, false),
+              "Right Alt + Print Screen does not match Ctrl + Print Screen when ForceShortcutModifiers is off");
+        check(!hotkey_binding_conflicts_with_reshade(0, false, false, CaptureAltMode::Off, rs_home, true) &&
+              !hotkey_binding_conflicts_with_reshade(0, false, false, CaptureAltMode::Off, rs_home, false),
+              "Unbound vk == 0 never conflicts with ReShade overlay key");
+        check(hotkey_binding_conflicts_with_reshade(0x24, false, false, CaptureAltMode::Off, rs_home, true),
+              "hotkey_binding_conflicts_with_reshade detects matching binding");
 
         reset_hotkey_suppression();
         check(!is_hotkey_capture_suppressed(), "Hotkey suppression initially off");
@@ -214,6 +232,8 @@ void run_config_hotkey_tests() {
 
     check(normalize_output_dir_input("  \"G:\\Shots\\Out\"  ") == "G:\\Shots\\Out",
           "normalize_output_dir_input trims quotes and whitespace");
+    check(normalize_output_dir_input("  \"G:\\Shots, HDR\\Out\"  ") == "G:\\Shots, HDR\\Out",
+          "normalize_output_dir_input preserves commas inside folder paths");
     check(normalize_output_dir_input("  C:\\  ") == "C:\\",
           "normalize_output_dir_input preserves drive root backslash");
     check(normalize_output_dir_input(std::string("G:\\Shots\0trailing", 17)) == "G:\\Shots",
@@ -222,6 +242,11 @@ void run_config_hotkey_tests() {
     Settings rel_cfg = def;
     rel_cfg.output_dir_utf8 = "CustomOut";
     check(resolve_output_dir(rel_cfg).filename() == L"CustomOut", "resolve_output_dir keeps relative subdir");
+    Settings uni_cfg = def;
+    uni_cfg.output_dir_utf8 = reinterpret_cast<const char *>(u8"Shots, HDR\\Shots_\u00E9_\u65E5");
+    check(classify_output_dir_mode(uni_cfg) == OutputDirMode::CustomRelative &&
+          resolve_output_dir(uni_cfg).filename() == L"Shots_\u00E9_\u65E5",
+          "resolve_output_dir preserves commas and UTF-8 Unicode relative paths");
 
     check(resolve_effective_export_format(def, false, reshade::api::format::r10g10b10a2_unorm) == ExportFormat::PngSdr16,
           "Default 10-bit upgraded SDR uses PngSdr16");
@@ -280,11 +305,32 @@ void run_config_hotkey_tests() {
     check(resolve_effective_sdr_copy_depth(s, SdrCopyFormat::Png) == SdrCopyDepth::Bits16,
           "16-bit SDR copy depth kept for PNG");
 
+    check(is_hdr_export_format(ExportFormat::ExrHdr16),
+          "ExrHdr16 remains an HDR export format");
+    check(is_valid_sdr_export_format(ExportFormat::ExrHdr16) &&
+          is_valid_sdr_export_format(ExportFormat::PngSdr8) &&
+          is_valid_sdr_export_format(ExportFormat::PngSdr16) &&
+          is_valid_sdr_export_format(ExportFormat::JxlSdr8) &&
+          is_valid_sdr_export_format(ExportFormat::JxlSdr12) &&
+          !is_valid_sdr_export_format(ExportFormat::PngHdr16) &&
+          !is_valid_sdr_export_format(ExportFormat::JxlHdr),
+          "is_valid_sdr_export_format accepts SDR formats and ExrHdr16 while rejecting PngHdr16/JxlHdr");
+
     s.sdr_export_format = ExportFormat::ExrHdr16;
-    check(resolve_effective_export_format(s, false, reshade::api::format::r10g10b10a2_unorm) == ExportFormat::PngSdr16,
-          "HDR enum in sdr_export_format falls back to PngSdr16 on 10-bit");
-    check(resolve_effective_export_format(s, false, reshade::api::format::r8g8b8a8_unorm) == ExportFormat::PngSdr8,
-          "HDR enum in sdr_export_format falls back to PngSdr8 on 8-bit");
+    check(resolve_effective_export_format(s, false, reshade::api::format::r8g8b8a8_unorm) == ExportFormat::ExrHdr16,
+          "ExrHdr16 accepted in sdr_export_format on 8-bit SDR without downgrade");
+    check(resolve_effective_export_format(s, false, reshade::api::format::r10g10b10a2_unorm) == ExportFormat::ExrHdr16,
+          "ExrHdr16 accepted in sdr_export_format on 10-bit SDR");
+    check(resolve_effective_export_format(s, false, reshade::api::format::r16g16b16a16_float) == ExportFormat::ExrHdr16,
+          "ExrHdr16 accepted in sdr_export_format on FP16 SDR");
+
+    for (ExportFormat bad_sdr : {ExportFormat::PngHdr16, ExportFormat::JxlHdr}) {
+        s.sdr_export_format = bad_sdr;
+        check(resolve_effective_export_format(s, false, reshade::api::format::r10g10b10a2_unorm) == ExportFormat::PngSdr16,
+              "PngHdr16/JxlHdr in sdr_export_format falls back to PngSdr16 on 10-bit");
+        check(resolve_effective_export_format(s, false, reshade::api::format::r8g8b8a8_unorm) == ExportFormat::PngSdr8,
+              "PngHdr16/JxlHdr in sdr_export_format falls back to PngSdr8 on 8-bit");
+    }
 
     s.reported_peak_nits = 900.0f;
     check(std::fabs(compute_effective_reported_peak_nits(s, true, 1200.0f) - 1200.0f) < 1e-4f,
@@ -395,6 +441,9 @@ void run_config_hotkey_tests() {
             check(!parse_reshade_key_binding(kModOvPos, sizeof(kModOvPos) - 1, kb) &&
                   !parse_reshade_key_binding(kModOvNeg, sizeof(kModOvNeg) - 1, kb),
                   "parse_reshade_key_binding rejects 32-bit strtol ERANGE overflow in modifier slots");
+            const std::string overlong_key(64, '9');
+            check(!parse_reshade_key_binding(overlong_key.data(), overlong_key.size(), kb),
+                  "parse_reshade_key_binding safely rejects 64-byte clamped oversized key");
             check(!default_settings().separate_window, "SeparateWindow defaults to false");
         }
 
@@ -417,7 +466,7 @@ void run_config_hotkey_tests() {
     {
         Settings dirty = default_settings();
         dirty.export_format = static_cast<ExportFormat>(99);
-        dirty.sdr_export_format = ExportFormat::ExrHdr16;
+        dirty.sdr_export_format = ExportFormat::PngHdr16;
         dirty.jxl_quality = static_cast<JxlQuality>(-5);
         dirty.capture_vk = 0x1B; // VK_ESCAPE
         dirty.exposure_ev = std::numeric_limits<float>::quiet_NaN();
@@ -441,6 +490,19 @@ void run_config_hotkey_tests() {
               live.output_dir_utf8 == "MyShots",
               "update_live_settings sanitizes and clamps all fields");
 
+        {
+            Settings sdr_exr = default_settings();
+            sdr_exr.sdr_export_format = ExportFormat::ExrHdr16;
+            update_live_settings(sdr_exr);
+            check(get_settings_snapshot().sdr_export_format == ExportFormat::ExrHdr16,
+                  "update_live_settings preserves ExrHdr16 in sdr_export_format");
+
+            sdr_exr.sdr_export_format = ExportFormat::JxlHdr;
+            update_live_settings(sdr_exr);
+            check(get_settings_snapshot().sdr_export_format == ExportFormat::PngSdr16,
+                  "update_live_settings falls back JxlHdr in sdr_export_format to PngSdr16");
+        }
+
         dirty.reported_peak_nits = 500.0f;
         dirty.reported_max_fall = 900.0f;
         apply_settings(dirty, nullptr);
@@ -448,14 +510,33 @@ void run_config_hotkey_tests() {
         check(applied.reported_peak_nits == 500.0f && applied.reported_max_fall == 500.0f,
               "apply_settings clamps reported_max_fall to reported_peak_nits");
 
-        for (int bad_vk : {0x15, 0x1B, 0x5D, 0x5F, 0xE5, 0xE7, 0xF6, 0xFE}) {
+        for (int bad_vk : {-1, 0x00, 0x01, 0x02, 0x07, 0x15, 0x1B, 0x5D, 0x5F, 0xE5, 0xE7, 0xF6, 0xFE, 0xFF, 0x100}) {
             Settings bad = default_settings();
             bad.capture_vk = bad_vk;
             update_live_settings(bad);
-            check(get_settings_snapshot().capture_vk == 0x2C,
-                  "Forbidden special/IME capture_vk resets to VK_SNAPSHOT");
+            const Settings snap = get_settings_snapshot();
+            check(snap.capture_vk == 0x2C,
+                  "Forbidden low/mouse/special/out-of-range capture_vk resets to VK_SNAPSHOT");
+        }
+        {
+            Settings back_ok = default_settings();
+            back_ok.capture_vk = 0x08;
+            back_ok.viewfinder_mode = ViewfinderMode::ElZone;
+            back_ok.native_hdr_preview = true;
+            update_live_settings(back_ok);
+            const Settings snap = get_settings_snapshot();
+            check(snap.capture_vk == 0x08,
+                  "Explicit VK_BACK capture_vk remains allowed");
+            check(snap.viewfinder_mode == ViewfinderMode::ElZone && snap.native_hdr_preview,
+                  "Live session-only viewfinder_mode and native_hdr_preview update in memory");
         }
         reset_settings(nullptr);
+        {
+            const Settings after_reset = get_settings_snapshot();
+            check(after_reset.viewfinder_mode == ViewfinderMode::Normal &&
+                  !after_reset.native_hdr_preview,
+                  "reset_settings resets viewfinder_mode and native_hdr_preview");
+        }
     }
 
     {

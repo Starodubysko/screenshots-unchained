@@ -27,6 +27,7 @@ struct PendingUpgrade {
     reshade::api::format original_format = reshade::api::format::unknown;
     bool original_was_srgb = false;
     bool flip_upgraded = false;
+    bool explicit_8bit_request = false;
     SwapchainSkipReason skip_reason = SwapchainSkipReason::None;
 };
 
@@ -163,6 +164,7 @@ bool on_upgrade_create_swapchain(reshade::api::device_api api, reshade::api::swa
             desc.back_buffer.texture.format,
             false,
             false,
+            false,
             reason
         };
     };
@@ -197,26 +199,26 @@ bool on_upgrade_create_swapchain(reshade::api::device_api api, reshade::api::swa
 
     uint32_t eff_w = desc.back_buffer.texture.width;
     uint32_t eff_h = desc.back_buffer.texture.height;
-    if (eff_w == 0 && eff_h == 0 && hwnd != nullptr) {
+    if ((eff_w == 0 || eff_h == 0) && hwnd != nullptr) {
         RECT rc{};
         if (GetClientRect(static_cast<HWND>(hwnd), &rc) && rc.right > rc.left && rc.bottom > rc.top) {
-            eff_w = static_cast<uint32_t>(rc.right - rc.left);
-            eff_h = static_cast<uint32_t>(rc.bottom - rc.top);
+            if (eff_w == 0) {
+                eff_w = static_cast<uint32_t>(rc.right - rc.left);
+            }
+            if (eff_h == 0) {
+                eff_h = static_cast<uint32_t>(rc.bottom - rc.top);
+            }
         }
     }
-    const bool zero_resize_upgraded =
-        prev_upgraded && desc.back_buffer.texture.width == 0 && desc.back_buffer.texture.height == 0;
-    if (!zero_resize_upgraded && (eff_w < 320 || eff_h < 240)) {
-        // Minimized or small ResizeBuffers(1, ...) on an already-upgraded FLIP_* swapchain still needs at least 2 back buffers.
+    if (!prev_upgraded && (eff_w < 320 || eff_h < 240)) {
+        // Small ResizeBuffers(1, ...) on a FLIP_* swapchain still needs at least 2 back buffers.
         if (api == reshade::api::device_api::d3d11 &&
-            (prev_upgraded || is_flip_mode(desc.present_mode)) &&
+            is_flip_mode(desc.present_mode) &&
             desc.back_buffer_count == 1) {
             desc.back_buffer_count = 2;
             return true;
         }
-        if (!prev_upgraded) {
-            mark_unupgraded(SwapchainSkipReason::TooSmall);
-        }
+        mark_unupgraded(SwapchainSkipReason::TooSmall);
         return false;
     }
 
@@ -250,9 +252,11 @@ bool on_upgrade_create_swapchain(reshade::api::device_api api, reshade::api::swa
     }
 
     bool was_srgb = false;
+    bool explicit_8bit = false;
     reshade::api::format orig_fmt = desc.back_buffer.texture.format;
     reshade::api::format target = reshade::api::format::unknown;
     if (is_8bit_sdr_format(desc.back_buffer.texture.format, was_srgb)) {
+        explicit_8bit = true;
         target = (s.swapchain_upgrade == SwapchainUpgradeMode::ForceFp16)
             ? reshade::api::format::r16g16b16a16_float
             : reshade::api::format::r10g10b10a2_unorm;
@@ -292,7 +296,7 @@ bool on_upgrade_create_swapchain(reshade::api::device_api api, reshade::api::swa
     if (hwnd != nullptr) {
         std::unique_lock<std::shared_mutex> lock(g_mutex);
         prune_dead_pending_locked();
-        g_pending[hwnd] = PendingUpgrade{target, orig_fmt, was_srgb, flip_upgraded, SwapchainSkipReason::None};
+        g_pending[hwnd] = PendingUpgrade{target, orig_fmt, was_srgb, flip_upgraded, explicit_8bit, SwapchainSkipReason::None};
     }
     return true;
 }
@@ -361,7 +365,10 @@ bool on_upgrade_init_swapchain(reshade::api::swapchain *sc, bool resize) {
     reshade::api::format expected = reshade::api::format::unknown;
     if (requested_upgrade) {
         expected = pending.target_format;
-    } else if (prev_upgraded && is_high_bit_depth_format(actual_fmt)) {
+    } else if (prev_upgraded &&
+               is_high_bit_depth_format(actual_fmt) &&
+               actual_fmt == prev_it->second.target_format &&
+               (!had_pending || pending.skip_reason == SwapchainSkipReason::ModeOff)) {
         // ResizeBuffers(..., DXGI_FORMAT_UNKNOWN) after disabling upgrade retains the active high-bit format.
         expected = actual_fmt;
     }
@@ -443,7 +450,7 @@ bool on_upgrade_init_swapchain(reshade::api::swapchain *sc, bool resize) {
         }
     }
     g_swapchains.emplace(sc, std::move(rec));
-    return requested_upgrade;
+    return requested_upgrade && (!resize || pending.explicit_8bit_request);
 }
 
 void on_upgrade_destroy_swapchain(reshade::api::swapchain *sc, bool resize) {

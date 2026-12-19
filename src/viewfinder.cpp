@@ -42,7 +42,8 @@ struct alignas(16) ViewfinderCB {
     float bt_inv_log_rho_hdr;
     float neutral_peak;
     float neutral_inv_peak_sq;
-    uint32_t pad[2];
+    uint32_t output_encoding;
+    uint32_t pad;
 };
 static_assert(sizeof(ViewfinderCB) == 64);
 
@@ -80,6 +81,7 @@ struct WorkDecision {
     bool is_hdr = false;
     bool is_scrgb = false;
     bool run_hdr_vf = false;
+    bool native_hdr_reencode = false;
     bool run_sdr_repair = false;
     uint32_t repair_mode = 0; // 0=srgb+dither, 1=linear_to_srgb+dither, 2=srgb_to_linear+dither, 3=fp16_linear_srgb_dither
     bool force_scrgb_fp16 = false;
@@ -117,6 +119,7 @@ std::atomic<int> g_tel_cs{0};
 std::atomic<int> g_tel_raw_cs{0};
 std::atomic<bool> g_tel_active{false};
 std::atomic<bool> g_tel_native_hdr_bypass{false};
+std::atomic<bool> g_tel_native_hdr_preview{false};
 std::atomic<bool> g_tel_sdr_repair{false};
 std::atomic<bool> g_tel_upgraded{false};
 std::atomic<bool> g_tel_upgraded_srgb{false};
@@ -222,8 +225,12 @@ bool ensure_gpu_locked(
     }
     const format typed = format_to_default_typed(bb.texture.format, 0);
     if (g_gpu.ready && g_gpu.dev == dev &&
+        (sc == nullptr || g_gpu.swapchain == sc) &&
         g_gpu.width == bb.texture.width && g_gpu.height == bb.texture.height &&
         g_gpu.back_format == bb.texture.format) {
+        if (queue != nullptr && g_gpu.queue != nullptr && queue != g_gpu.queue) {
+            g_gpu.queue->wait_idle();
+        }
         if (queue != nullptr) {
             g_gpu.queue = queue;
         }
@@ -233,6 +240,7 @@ bool ensure_gpu_locked(
         return true;
     }
     if (g_gpu.failed && g_gpu.dev == dev &&
+        (sc == nullptr || g_gpu.swapchain == sc) &&
         g_gpu.width == bb.texture.width && g_gpu.height == bb.texture.height &&
         g_gpu.back_format == bb.texture.format) {
         g_tel_init_error.store(static_cast<int>(g_gpu.init_error), std::memory_order_relaxed);
@@ -443,13 +451,21 @@ void sync_imgui_overlay_locked(reshade::api::effect_runtime *rt, int desired_mod
     g_tel_overlay_patch_mode.store(desired_mode, std::memory_order_relaxed);
 }
 
+uint32_t output_encoding_for(const WorkDecision &d) {
+    if (d.run_hdr_vf && d.native_hdr_reencode) {
+        return d.is_scrgb ? 2u : 1u;
+    }
+    return 0u;
+}
+
 void draw_fullscreen_pass_locked(
     reshade::api::command_list *cmd,
     reshade::api::resource back_buffer,
     reshade::api::resource_view rtv,
     reshade::api::pipeline pipe,
     reshade::api::resource_usage bb_usage,
-    uint32_t repair_mode) {
+    uint32_t repair_mode,
+    uint32_t output_encoding) {
     using namespace reshade::api;
     const resource copy_pair[2] = {back_buffer, g_gpu.scratch_res};
     const resource_usage copy_before[2] = {bb_usage, resource_usage::shader_resource};
@@ -462,7 +478,7 @@ void draw_fullscreen_pass_locked(
     const HotSettings s = get_hot_settings();
     const HookTelemetry hk = get_hook_telemetry();
     const float eff_peak = compute_effective_reported_peak_nits(s, hk.native_hdr_display, hk.real_display_peak_nits);
-    const float ev = std::isfinite(s.exposure_ev) ? s.exposure_ev : 0.0f;
+    const float ev = color::sanitize_exposure_ev(s.exposure_ev);
     const float pw = std::max(color::sanitize_finite(s.paper_white_nits), 1.0f);
     const color::Bt2446aContext bt_ctx = color::make_bt2446a_context(pw, eff_peak, ev);
     const color::NeutralShoulderParams sp = color::make_neutral_shoulder_params(pw, eff_peak);
@@ -471,7 +487,7 @@ void draw_fullscreen_pass_locked(
     ViewfinderCB cb{};
     cb.mode = static_cast<uint32_t>(s.viewfinder_mode);
     cb.curve = static_cast<uint32_t>(s.tone_curve);
-    cb.dithering = have_bn ? 1u : 0u;
+    cb.dithering = (have_bn && output_encoding == 0u) ? 1u : 0u;
     cb.frame_index = static_cast<uint32_t>(g_frame_index);
     cb.repair_mode = repair_mode;
     cb.exp_scale = std::exp2(ev);
@@ -483,6 +499,8 @@ void draw_fullscreen_pass_locked(
     cb.bt_inv_log_rho_hdr = bt_ctx.inv_log_rho_hdr;
     cb.neutral_peak = sp.peak;
     cb.neutral_inv_peak_sq = sp.inv_peak_sq;
+    cb.output_encoding = output_encoding;
+    cb.pad = 0u;
 
     const resource_view srvs[2] = {g_gpu.scratch_srv, g_gpu.blue_noise_srv};
     cmd->bind_render_targets_and_depth_stencil(1, &rtv);
@@ -542,13 +560,13 @@ WorkDecision evaluate_frame_locked(reshade::api::swapchain *sc) {
 
     const HotSettings s = get_hot_settings();
     d.native_hdr = is_native_hdr_display();
-    const bool hdr_bypass = d.native_hdr || s.debug_bypass_viewfinder;
+    const bool hdr_bypass = (d.native_hdr && !s.native_hdr_preview) || s.debug_bypass_viewfinder;
     const bool sdr_repair_bypass = s.debug_bypass_viewfinder;
-    g_tel_native_hdr_bypass.store(d.native_hdr && d.is_hdr, std::memory_order_relaxed);
 
     const bool api_ok = gpu::is_d3d11_or_d3d12(dev);
     const bool msaa_ok = (desc.texture.samples <= 1);
     const bool gpu_failed_for_bb = g_gpu.failed && g_gpu.dev == dev &&
+                                   g_gpu.swapchain == sc &&
                                    g_gpu.width == desc.texture.width &&
                                    g_gpu.height == desc.texture.height &&
                                    g_gpu.back_format == desc.texture.format;
@@ -571,6 +589,7 @@ WorkDecision evaluate_frame_locked(reshade::api::swapchain *sc) {
     const bool have_bn = (g_blue_noise_ptr != nullptr && g_blue_noise_size == kBlueNoiseBytes);
     if (wants_hdr_vf && can_run_gpu) {
         d.run_hdr_vf = true;
+        d.native_hdr_reencode = d.native_hdr;
     } else if (!d.is_hdr && upg.upgraded) {
         const bool is_fp16 = (fmt == reshade::api::format::r16g16b16a16_float);
         d.force_scrgb_fp16 = is_fp16 && (upg.srgb_rtv_seen || (!sdr_repair_bypass && can_run_gpu));
@@ -596,6 +615,8 @@ WorkDecision evaluate_frame_locked(reshade::api::swapchain *sc) {
     }
 
     g_tel_active.store(d.run_hdr_vf, std::memory_order_relaxed);
+    g_tel_native_hdr_preview.store(d.native_hdr_reencode, std::memory_order_relaxed);
+    g_tel_native_hdr_bypass.store(d.native_hdr && d.is_hdr && !d.native_hdr_reencode, std::memory_order_relaxed);
     g_tel_sdr_repair.store(d.run_sdr_repair, std::memory_order_relaxed);
     g_tel_shader_path.store(static_cast<int>(shader_path_for(d)), std::memory_order_relaxed);
     return d;
@@ -636,7 +657,10 @@ bool run_pass_outside_effects_locked(
         guard.capture(d3d11_ctx);
     }
 
-    draw_fullscreen_pass_locked(cmd, back_buffer, rtv, pipe, resource_usage::present, d.run_hdr_vf ? 0u : d.repair_mode);
+    draw_fullscreen_pass_locked(
+        cmd, back_buffer, rtv, pipe, resource_usage::present,
+        d.run_hdr_vf ? 0u : d.repair_mode,
+        output_encoding_for(d));
 
     if (d3d11_ctx != nullptr) {
         guard.restore(d3d11_ctx);
@@ -741,6 +765,8 @@ void on_viewfinder_destroy_swapchain(reshade::api::swapchain *sc, bool resize) {
     if (!resize && matches_runtime) {
         g_runtime_sc = nullptr;
         g_tel_active.store(false, std::memory_order_relaxed);
+        g_tel_native_hdr_preview.store(false, std::memory_order_relaxed);
+        g_tel_native_hdr_bypass.store(false, std::memory_order_relaxed);
         g_tel_sdr_repair.store(false, std::memory_order_relaxed);
         g_tel_shader_path.store(static_cast<int>(ViewfinderShaderPath::None), std::memory_order_relaxed);
     }
@@ -802,16 +828,19 @@ void on_viewfinder_present(reshade::api::command_queue *queue, reshade::api::swa
     if ((d.run_hdr_vf || d.run_sdr_repair) &&
         !ensure_gpu_locked(sc->get_device(), queue, sc, d.back_buffer)) {
         d.run_hdr_vf = false;
+        d.native_hdr_reencode = false;
         d.run_sdr_repair = false;
         if (!d.is_hdr && d.swapchain_upgraded && !d.upgraded_srgb_rtv) {
             d.force_scrgb_fp16 = false;
         }
         g_tel_active.store(false, std::memory_order_relaxed);
+        g_tel_native_hdr_preview.store(false, std::memory_order_relaxed);
+        g_tel_native_hdr_bypass.store(d.native_hdr && d.is_hdr, std::memory_order_relaxed);
         g_tel_sdr_repair.store(false, std::memory_order_relaxed);
         g_tel_shader_path.store(static_cast<int>(ViewfinderShaderPath::None), std::memory_order_relaxed);
     }
 
-    sync_swapchain_colorspace(sc, d.color_kind, d.run_hdr_vf, d.force_scrgb_fp16);
+    sync_swapchain_colorspace(sc, d.color_kind, d.run_hdr_vf && !d.native_hdr_reencode, d.force_scrgb_fp16);
 
     const bool is_primary_sc = (sc == g_runtime_sc);
     // Keep ReShade's effect runtime color space in sync without overwriting HLG or FP16 scRGB upgrades.
@@ -821,7 +850,7 @@ void on_viewfinder_present(reshade::api::command_queue *queue, reshade::api::swa
     }
 
     int desired_overlay_mode = 0;
-    if (d.run_hdr_vf) {
+    if (d.run_hdr_vf && !d.native_hdr_reencode) {
         desired_overlay_mode = d.is_scrgb ? 2 : 1;
     } else if (d.force_scrgb_fp16 && !d.native_hdr) {
         desired_overlay_mode = 2;
@@ -831,7 +860,7 @@ void on_viewfinder_present(reshade::api::command_queue *queue, reshade::api::swa
     g_frame_decision = d;
     g_frame_decision_idx = frame_idx;
 
-    bool will_run_effects = has_active_techniques(g_runtime);
+    bool will_run_effects = is_primary_sc && has_active_techniques(g_runtime);
     if (!will_run_effects && is_primary_sc && g_runtime != nullptr &&
         g_runtime->get_effects_state() && has_any_techniques(g_runtime)) {
         poll_hotkey_once_this_frame_locked(g_runtime);
@@ -841,7 +870,6 @@ void on_viewfinder_present(reshade::api::command_queue *queue, reshade::api::swa
         }
     }
 
-    const bool effects_ran = (g_effects_began_frame == g_frame_index);
     if (!d.run_hdr_vf && !d.run_sdr_repair) {
         if (g_gpu.ready || !g_gpu.back_rtvs.empty()) {
             release_gpu_locked(g_gpu.queue);
@@ -849,7 +877,7 @@ void on_viewfinder_present(reshade::api::command_queue *queue, reshade::api::swa
         if (!will_run_effects) {
             poll_hotkey_once_this_frame_locked(g_runtime);
             DepthCaptureStatus depth_status = DepthCaptureStatus::Off;
-            const reshade::api::resource depth_res = prepare_depth_copy(g_runtime, queue, nullptr, sc, d.back_buffer, false, effects_ran, depth_status);
+            const reshade::api::resource depth_res = prepare_depth_copy(g_runtime, queue, nullptr, sc, d.back_buffer, false, false, depth_status);
             consume_capture_if_requested(queue, nullptr, sc, d.back_buffer, reshade::api::resource_usage::present, frame_idx, depth_res, depth_status);
             g_tel_exec_path.store(static_cast<int>(ViewfinderExecPath::Present), std::memory_order_relaxed);
             g_done_this_frame = true;
@@ -863,10 +891,12 @@ void on_viewfinder_present(reshade::api::command_queue *queue, reshade::api::swa
     if (!will_run_effects) {
         poll_hotkey_once_this_frame_locked(g_runtime);
         DepthCaptureStatus depth_status = DepthCaptureStatus::Off;
-        const reshade::api::resource depth_res = prepare_depth_copy(g_runtime, queue, nullptr, sc, d.back_buffer, false, effects_ran, depth_status);
+        const reshade::api::resource depth_res = prepare_depth_copy(g_runtime, queue, nullptr, sc, d.back_buffer, false, false, depth_status);
         consume_capture_if_requested(queue, nullptr, sc, d.back_buffer, reshade::api::resource_usage::present, frame_idx, depth_res, depth_status);
         if (!run_pass_outside_effects_locked(queue, sc, d.back_buffer, d)) {
             g_tel_active.store(false, std::memory_order_relaxed);
+            g_tel_native_hdr_preview.store(false, std::memory_order_relaxed);
+            g_tel_native_hdr_bypass.store(d.native_hdr && d.is_hdr, std::memory_order_relaxed);
             g_tel_sdr_repair.store(false, std::memory_order_relaxed);
             g_tel_shader_path.store(static_cast<int>(ViewfinderShaderPath::None), std::memory_order_relaxed);
         }
@@ -911,10 +941,10 @@ void on_viewfinder_finish_effects(
         return;
     }
 
-    poll_hotkey_once_this_frame_locked(runtime);
     const WorkDecision d = (g_frame_decision_idx == g_frame_index)
         ? g_frame_decision
         : evaluate_frame_locked(g_runtime_sc);
+    poll_hotkey_once_this_frame_locked(runtime);
 
     DepthCaptureStatus depth_status = DepthCaptureStatus::Off;
     const reshade::api::resource depth_res = prepare_depth_copy(
@@ -941,10 +971,13 @@ void on_viewfinder_finish_effects(
                 rtv,
                 pipe,
                 reshade::api::resource_usage::render_target,
-                d.run_hdr_vf ? 0u : d.repair_mode);
+                d.run_hdr_vf ? 0u : d.repair_mode,
+                output_encoding_for(d));
             drew_viewfinder = true;
         } else {
             g_tel_active.store(false, std::memory_order_relaxed);
+            g_tel_native_hdr_preview.store(false, std::memory_order_relaxed);
+            g_tel_native_hdr_bypass.store(d.native_hdr && d.is_hdr, std::memory_order_relaxed);
             g_tel_sdr_repair.store(false, std::memory_order_relaxed);
             g_tel_shader_path.store(static_cast<int>(ViewfinderShaderPath::None), std::memory_order_relaxed);
         }
@@ -980,14 +1013,15 @@ void on_viewfinder_overlay(reshade::api::effect_runtime *runtime) {
     if (queue == nullptr) {
         return;
     }
-    poll_hotkey_once_this_frame_locked(runtime);
     const reshade::api::resource bb = runtime->get_current_back_buffer();
     if (bb.handle == 0) {
+        poll_hotkey_once_this_frame_locked(runtime);
         return;
     }
     const WorkDecision d = (g_frame_decision_idx == g_frame_index)
         ? g_frame_decision
         : evaluate_frame_locked(g_runtime_sc);
+    poll_hotkey_once_this_frame_locked(runtime);
 
     DepthCaptureStatus depth_status = DepthCaptureStatus::Off;
     const reshade::api::resource depth_res = prepare_depth_copy(
@@ -996,6 +1030,8 @@ void on_viewfinder_overlay(reshade::api::effect_runtime *runtime) {
     if ((d.run_hdr_vf || d.run_sdr_repair) &&
         !run_pass_outside_effects_locked(queue, g_runtime_sc, bb, d)) {
         g_tel_active.store(false, std::memory_order_relaxed);
+        g_tel_native_hdr_preview.store(false, std::memory_order_relaxed);
+        g_tel_native_hdr_bypass.store(d.native_hdr && d.is_hdr, std::memory_order_relaxed);
         g_tel_sdr_repair.store(false, std::memory_order_relaxed);
         g_tel_shader_path.store(static_cast<int>(ViewfinderShaderPath::None), std::memory_order_relaxed);
     }
@@ -1029,6 +1065,7 @@ ViewfinderTelemetry get_viewfinder_telemetry() {
     t.swapchain_raw_cs = static_cast<reshade::api::color_space>(g_tel_raw_cs.load(std::memory_order_relaxed));
     t.active = g_tel_active.load(std::memory_order_relaxed);
     t.native_hdr_bypass = g_tel_native_hdr_bypass.load(std::memory_order_relaxed);
+    t.native_hdr_preview = g_tel_native_hdr_preview.load(std::memory_order_relaxed);
     t.sdr_repair_active = g_tel_sdr_repair.load(std::memory_order_relaxed);
     t.swapchain_upgraded = g_tel_upgraded.load(std::memory_order_relaxed);
     t.upgraded_srgb_rtv = g_tel_upgraded_srgb.load(std::memory_order_relaxed);

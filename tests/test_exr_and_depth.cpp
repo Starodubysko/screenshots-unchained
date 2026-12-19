@@ -1,4 +1,5 @@
 #include "test_common.hpp"
+#include "capture.hpp"
 #include "color_math.hpp"
 
 #define TINYEXR_USE_MINIZ 1
@@ -500,6 +501,71 @@ void run_exr_and_depth_tests() {
               !std::filesystem::exists(tmp_dir / L"exr_combo_depth.png"),
               "EXR+Depth embeds Z and writes SDR copy without redundant _depth.png");
 
+        CaptureEncodeOptions exr_jxl_d;
+        exr_jxl_d.export_format = ExportFormat::ExrHdr16;
+        exr_jxl_d.include_depth = true;
+        exr_jxl_d.sdr_copy_format = SdrCopyFormat::Jxl;
+        exr_jxl_d.sdr_copy_depth = SdrCopyDepth::Bits12;
+        exr_jxl_d.output_path = tmp_dir / L"exr_jxl_hdr.exr";
+        check(encode_and_write_capture(raw_hdr_d, exr_jxl_d, nullptr, dstats, derr), derr.c_str());
+        check(dstats.wrote_depth_z && dstats.depth_copy_bytes == 0u && dstats.sdr_copy_bytes > 0u &&
+              std::filesystem::exists(tmp_dir / L"exr_jxl_sdr.jxl") &&
+              !std::filesystem::exists(tmp_dir / L"exr_jxl_depth.png"),
+              "EXR+Depth with JXL SDR copy embeds Z and skips redundant _depth.png");
+        {
+            JxlBasicInfo jinfo{};
+            JxlColorEncoding jce{};
+            std::vector<uint16_t> jpx;
+            check(decode_jxl_for_test(tmp_dir / L"exr_jxl_sdr.jxl", jinfo, jce, jpx) &&
+                  jinfo.bits_per_sample == 12u && jce.transfer_function == JXL_TRANSFER_FUNCTION_SRGB,
+                  "EXR+Depth JXL SDR copy decodes cleanly");
+        }
+
+        std::filesystem::create_directories(tmp_dir / L"exr_sdr_fail_sdr.png", ec);
+        CaptureEncodeOptions exr_sdr_fail = exr_combo_d;
+        exr_sdr_fail.output_path = tmp_dir / L"exr_sdr_fail_hdr.exr";
+        check(encode_and_write_capture(raw_hdr_d, exr_sdr_fail, nullptr, dstats, derr), derr.c_str());
+        check(dstats.wrote_depth_z && dstats.depth_copy_bytes == 0u &&
+              dstats.sdr_copy_bytes == 0u && !dstats.sdr_copy_error.empty(),
+              "EXR+Depth preserves wrote_depth_z when companion SDR copy fails");
+
+        RawCaptureData raw_bad_z = raw_hdr_d;
+        raw_bad_z.depth_z.pop_back();
+        CaptureEncodeOptions exr_bad_z;
+        exr_bad_z.export_format = ExportFormat::ExrHdr16;
+        exr_bad_z.include_depth = true;
+        exr_bad_z.sdr_copy_format = SdrCopyFormat::Off;
+        exr_bad_z.output_path = tmp_dir / L"bad_z_hdr.exr";
+        check(encode_and_write_capture(raw_bad_z, exr_bad_z, nullptr, dstats, derr), derr.c_str());
+        check(!dstats.wrote_depth_z && dstats.depth_copy_bytes == 0u,
+              "EXR skips Z channel when non-empty depth_z size mismatches pixel count");
+        {
+            EXRVersion bv{};
+            EXRHeader bh{};
+            InitEXRHeader(&bh);
+            const char *berr = nullptr;
+            const std::string bu8 = path_to_utf8(exr_bad_z.output_path);
+            const bool bad_hdr_ok =
+                ParseEXRVersionFromFile(&bv, bu8.c_str()) == TINYEXR_SUCCESS &&
+                ParseEXRHeaderFromFile(&bh, &bv, bu8.c_str(), &berr) == TINYEXR_SUCCESS;
+            if (berr != nullptr) {
+                FreeEXRErrorMessage(berr);
+            }
+            check(bad_hdr_ok && bh.num_channels == 3,
+                  "EXR with mismatched depth_z writes 3-channel file");
+            FreeEXRHeader(&bh);
+        }
+
+        CaptureEncodeOptions png_bad_z;
+        png_bad_z.export_format = ExportFormat::PngHdr16;
+        png_bad_z.include_depth = true;
+        png_bad_z.sdr_copy_format = SdrCopyFormat::Off;
+        png_bad_z.output_path = tmp_dir / L"bad_z_hdr.png";
+        check(encode_and_write_capture(raw_bad_z, png_bad_z, nullptr, dstats, derr), derr.c_str());
+        check(!dstats.wrote_depth_z && dstats.depth_copy_bytes == 0u &&
+              !std::filesystem::exists(tmp_dir / L"bad_z_depth.png"),
+              "PNG skips companion depth map when non-empty depth_z size mismatches pixel count");
+
         RawCaptureData raw_hdr_nod = make_test_hdr_image(16, 4);
         CaptureEncodeOptions png_nod;
         png_nod.export_format = ExportFormat::PngHdr16;
@@ -510,6 +576,174 @@ void run_exr_and_depth_tests() {
         check(!dstats.wrote_depth_z && dstats.depth_copy_bytes == 0u &&
               !std::filesystem::exists(tmp_dir / L"no_depth_depth.png"),
               "Non-EXR skips companion depth PNG cleanly when depth_z is empty");
+    }
+
+    {
+        check(std::strcmp(depth_capture_status_label(DepthCaptureStatus::MsaaUnsupported), "MsaaUnsupported") == 0,
+              "depth_capture_status_label formats MsaaUnsupported");
+
+        // SDR 8-bit sRGB to EXR + Z (no duplicate _depth.png, no companion SDR copy)
+        RawCaptureData sdr8;
+        sdr8.width = 4;
+        sdr8.height = 2;
+        sdr8.dxgi_format = 28;
+        sdr8.color_kind = SourceColorKind::Srgb;
+        sdr8.sdr_is_linear = false;
+        sdr8.pixel_stride = 4;
+        sdr8.row_stride = 16;
+        sdr8.pixels.assign(32, 0);
+        const uint8_t px8[4][4] = {
+            {0, 0, 0, 255},
+            {128, 64, 255, 255},
+            {255, 255, 255, 255},
+            {10, 200, 50, 255},
+        };
+        std::memcpy(sdr8.pixels.data(), px8, sizeof(px8));
+        sdr8.depth_z = {0.0f, 0.25f, 0.5f, 1.0f, 0.1f, 0.2f, 0.3f, 0.4f};
+
+        CaptureEncodeOptions sdr_exr_opts;
+        sdr_exr_opts.export_format = ExportFormat::ExrHdr16;
+        sdr_exr_opts.exr_primaries = ExrPrimaries::Rec709;
+        sdr_exr_opts.include_depth = true;
+        sdr_exr_opts.sdr_copy_format = SdrCopyFormat::Png;
+        sdr_exr_opts.output_path = tmp_dir / L"sdr8_sdr.exr";
+        check(encode_and_write_capture(sdr8, sdr_exr_opts, nullptr, stats, err), err.c_str());
+        check(stats.wrote_depth_z && stats.depth_copy_bytes == 0u && stats.sdr_copy_bytes == 0u &&
+              !std::filesystem::exists(tmp_dir / L"sdr8_depth.png") &&
+              !std::filesystem::exists(tmp_dir / L"sdr8_sdr.png"),
+              "8-bit SDR EXR embeds Z without duplicate _depth.png or companion SDR copy");
+        {
+            const std::string u8 = path_to_utf8(sdr_exr_opts.output_path);
+            EXRVersion ver{};
+            EXRHeader hdr{};
+            InitEXRHeader(&hdr);
+            EXRImage img{};
+            InitEXRImage(&img);
+            const char *perr = nullptr;
+            check(ParseEXRVersionFromFile(&ver, u8.c_str()) == TINYEXR_SUCCESS &&
+                  ParseEXRHeaderFromFile(&hdr, &ver, u8.c_str(), &perr) == TINYEXR_SUCCESS &&
+                  LoadEXRImageFromFile(&img, &hdr, u8.c_str(), &perr) == TINYEXR_SUCCESS,
+                  "8-bit SDR EXR reloads cleanly");
+            check(hdr.num_channels == 4 &&
+                  std::strcmp(hdr.channels[3].name, "Z") == 0 &&
+                  hdr.channels[3].pixel_type == TINYEXR_PIXELTYPE_FLOAT,
+                  "8-bit SDR EXR contains float Z channel");
+            const uint16_t *pb = reinterpret_cast<const uint16_t *>(img.images[0]);
+            const uint16_t *pg = reinterpret_cast<const uint16_t *>(img.images[1]);
+            const uint16_t *pr = reinterpret_cast<const uint16_t *>(img.images[2]);
+            const float *pz = reinterpret_cast<const float *>(img.images[3]);
+            check(half_to_float(pr[0]) == 0.0f &&
+                  std::fabs(half_to_float(pr[1]) - srgb_to_linear_scalar(128.0f / 255.0f)) < 2e-3f &&
+                  std::fabs(half_to_float(pg[1]) - srgb_to_linear_scalar(64.0f / 255.0f)) < 2e-3f &&
+                  std::fabs(half_to_float(pb[1]) - 1.0f) < 1e-3f &&
+                  std::fabs(half_to_float(pr[2]) - 1.0f) < 1e-3f &&
+                  std::fabs(pz[1] - round_depth_fp24(0.25f)) == 0.0f,
+                  "8-bit SDR EXR linearizes sRGB pixels and preserves Z accurately");
+            FreeEXRImage(&img);
+            FreeEXRHeader(&hdr);
+        }
+
+        // SDR 10-bit (gamma-encoded and linear) to EXR + Z
+        for (bool linear_sdr : {false, true}) {
+            RawCaptureData sdr10;
+            sdr10.width = 4;
+            sdr10.height = 1;
+            sdr10.dxgi_format = 24;
+            sdr10.color_kind = SourceColorKind::Srgb;
+            sdr10.sdr_is_linear = linear_sdr;
+            sdr10.pixel_stride = 4;
+            sdr10.row_stride = 16;
+            sdr10.pixels.resize(16);
+            const uint32_t packed[4] = {
+                (3u << 30) | (0u << 20) | (0u << 10) | 0u,
+                (3u << 30) | (1023u << 20) | (512u << 10) | 256u,
+                (3u << 30) | (1023u << 20) | (1023u << 10) | 1023u,
+                (3u << 30) | (128u << 20) | (768u << 10) | 640u,
+            };
+            std::memcpy(sdr10.pixels.data(), packed, sizeof(packed));
+            sdr10.depth_z = {0.0f, 0.375f, 0.75f, 1.0f};
+
+            sdr_exr_opts.output_path = tmp_dir / (linear_sdr ? L"sdr10_lin_sdr.exr" : L"sdr10_srgb_sdr.exr");
+            check(encode_and_write_capture(sdr10, sdr_exr_opts, nullptr, stats, err), err.c_str());
+            check(stats.wrote_depth_z && stats.depth_copy_bytes == 0u &&
+                  !std::filesystem::exists(tmp_dir / (linear_sdr ? L"sdr10_lin_depth.png" : L"sdr10_srgb_depth.png")),
+                  "10-bit SDR EXR embeds Z without duplicate _depth.png");
+
+            const std::string u8 = path_to_utf8(sdr_exr_opts.output_path);
+            EXRVersion ver{};
+            EXRHeader hdr{};
+            InitEXRHeader(&hdr);
+            EXRImage img{};
+            InitEXRImage(&img);
+            const char *perr = nullptr;
+            check(ParseEXRVersionFromFile(&ver, u8.c_str()) == TINYEXR_SUCCESS &&
+                  ParseEXRHeaderFromFile(&hdr, &ver, u8.c_str(), &perr) == TINYEXR_SUCCESS &&
+                  LoadEXRImageFromFile(&img, &hdr, u8.c_str(), &perr) == TINYEXR_SUCCESS,
+                  "10-bit SDR EXR reloads cleanly");
+            const uint16_t *pg = reinterpret_cast<const uint16_t *>(img.images[1]);
+            const uint16_t *pr = reinterpret_cast<const uint16_t *>(img.images[2]);
+            const float *pz = reinterpret_cast<const float *>(img.images[3]);
+            const float exp_r1 = linear_sdr ? (256.0f / 1023.0f) : srgb_to_linear_scalar(256.0f / 1023.0f);
+            const float exp_g1 = linear_sdr ? (512.0f / 1023.0f) : srgb_to_linear_scalar(512.0f / 1023.0f);
+            check(std::fabs(half_to_float(pr[1]) - exp_r1) < 2e-3f &&
+                  std::fabs(half_to_float(pg[1]) - exp_g1) < 2e-3f &&
+                  std::fabs(pz[1] - round_depth_fp24(0.375f)) == 0.0f,
+                  "10-bit SDR EXR decodes linear/sRGB channels and Z accurately");
+            FreeEXRImage(&img);
+            FreeEXRHeader(&hdr);
+        }
+
+        // Linear FP16 SDR with above-1.0 headroom preserved to EXR + Z
+        RawCaptureData sdr_fp16;
+        sdr_fp16.width = 4;
+        sdr_fp16.height = 1;
+        sdr_fp16.dxgi_format = 10;
+        sdr_fp16.color_kind = SourceColorKind::Srgb;
+        sdr_fp16.sdr_is_linear = true;
+        sdr_fp16.pixel_stride = 8;
+        sdr_fp16.row_stride = 32;
+        sdr_fp16.pixels.resize(32);
+        const uint16_t px16[4][4] = {
+            {float_to_half(0.0f), float_to_half(0.5f), float_to_half(1.0f), float_to_half(1.0f)},
+            {float_to_half(2.5f), float_to_half(4.25f), float_to_half(1.75f), float_to_half(1.0f)},
+            {0x7E00u, 0x7C00u, float_to_half(0.25f), float_to_half(1.0f)},
+            {float_to_half(0.18f), float_to_half(0.18f), float_to_half(0.18f), float_to_half(1.0f)},
+        };
+        std::memcpy(sdr_fp16.pixels.data(), px16, sizeof(px16));
+        sdr_fp16.depth_z = {0.125f, 0.5f, 0.875f, 1.0f};
+
+        sdr_exr_opts.output_path = tmp_dir / L"sdr_fp16_sdr.exr";
+        check(encode_and_write_capture(sdr_fp16, sdr_exr_opts, nullptr, stats, err), err.c_str());
+        check(stats.wrote_depth_z && stats.depth_copy_bytes == 0u && stats.sdr_copy_bytes == 0u &&
+              !std::filesystem::exists(tmp_dir / L"sdr_fp16_depth.png"),
+              "Linear FP16 SDR EXR embeds Z without duplicate _depth.png");
+        {
+            const std::string u8 = path_to_utf8(sdr_exr_opts.output_path);
+            EXRVersion ver{};
+            EXRHeader hdr{};
+            InitEXRHeader(&hdr);
+            EXRImage img{};
+            InitEXRImage(&img);
+            const char *perr = nullptr;
+            check(ParseEXRVersionFromFile(&ver, u8.c_str()) == TINYEXR_SUCCESS &&
+                  ParseEXRHeaderFromFile(&hdr, &ver, u8.c_str(), &perr) == TINYEXR_SUCCESS &&
+                  LoadEXRImageFromFile(&img, &hdr, u8.c_str(), &perr) == TINYEXR_SUCCESS,
+                  "Linear FP16 SDR EXR reloads cleanly");
+            const uint16_t *pb = reinterpret_cast<const uint16_t *>(img.images[0]);
+            const uint16_t *pg = reinterpret_cast<const uint16_t *>(img.images[1]);
+            const uint16_t *pr = reinterpret_cast<const uint16_t *>(img.images[2]);
+            const float *pz = reinterpret_cast<const float *>(img.images[3]);
+            check(std::fabs(half_to_float(pr[1]) - 2.5f) < 1e-2f &&
+                  std::fabs(half_to_float(pg[1]) - 4.25f) < 2e-2f &&
+                  std::fabs(half_to_float(pb[1]) - 1.75f) < 1e-2f &&
+                  half_to_float(pr[2]) == 0.0f &&
+                  half_to_float(pg[2]) == 0.0f &&
+                  std::fabs(half_to_float(pb[2]) - 0.25f) < 1e-3f &&
+                  std::fabs(pz[2] - round_depth_fp24(0.875f)) == 0.0f,
+                  "Linear FP16 SDR EXR preserves above-1.0 headroom, sanitizes NaN/Inf and embeds Z");
+            FreeEXRImage(&img);
+            FreeEXRHeader(&hdr);
+        }
     }
 
     std::filesystem::remove_all(tmp_dir, ec);

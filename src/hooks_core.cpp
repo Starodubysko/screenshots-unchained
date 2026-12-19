@@ -259,6 +259,14 @@ bool is_target_hooked_locked(void *target) {
     return g_hooked_targets.count(target) != 0;
 }
 
+bool is_target_disabled_locked(void *target) {
+    return g_disabled_targets.count(target) != 0;
+}
+
+void mark_target_disabled_locked(void *target) {
+    g_disabled_targets.insert(target);
+}
+
 bool try_reuse_existing_hook_locked(void *target) {
     if (g_disabled_targets.count(target) == 0) {
         return true;
@@ -276,15 +284,6 @@ void register_hook_target_locked(void *target) {
     g_hooked_targets.insert(target);
     g_disabled_targets.erase(target);
     g_hooked_target_count.store(g_hooked_targets.size(), std::memory_order_release);
-}
-
-bool unregister_hook_target_locked(void *target) {
-    g_disabled_targets.erase(target);
-    if (g_hooked_targets.erase(target) == 0) {
-        return false;
-    }
-    g_hooked_target_count.store(g_hooked_targets.size(), std::memory_order_release);
-    return true;
 }
 
 bool is_non_nvidia_active_gpu() noexcept {
@@ -452,7 +451,7 @@ void update_render_device_vendor(reshade::api::device *dev) {
         return;
     }
     uint32_t vid = 0;
-    if (dev->get_property(reshade::api::device_properties::vendor_id, &vid) && vid != 0u) {
+    if (dev->get_property(reshade::api::device_properties::vendor_id, &vid) && vid != 0u && vid != 0x1414u) {
         g_render_device_vendor_id.store(vid, std::memory_order_relaxed);
         g_gpu_vendor_id.store(vid, std::memory_order_relaxed);
     }
@@ -532,9 +531,15 @@ void install_early_hooks(bool allow_load_library) {
     if (s.spoof_dxgi) {
         hooks::install_dxgi_output_hook(allow_load_library);
         hooks::install_display_config_hook(allow_load_library);
+    } else {
+        hooks::probe_initial_display_metrics(allow_load_library);
     }
     if (nv_avail && (s.spoof_nvapi || s.hide_nvapi) && !hooks::is_non_nvidia_active_gpu()) {
         hooks::install_nvapi_hook(allow_load_library);
+    }
+    if (has_active_hooks()) {
+        // Pin outside DllMain once any detour is live so FreeLibrary cannot unmap active trampolines.
+        pin_self_module();
     }
 }
 
@@ -590,14 +595,16 @@ bool has_active_hooks() {
 
 void pin_self_module() {
     static std::atomic<bool> pinned{false};
-    if (pinned.exchange(true, std::memory_order_acq_rel)) {
+    if (pinned.load(std::memory_order_acquire)) {
         return;
     }
     HMODULE dummy = nullptr;
-    GetModuleHandleExW(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-        reinterpret_cast<LPCWSTR>(&pin_self_module),
-        &dummy);
+    if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(&pin_self_module),
+            &dummy)) {
+        pinned.store(true, std::memory_order_release);
+    }
 }
 
 void record_device_init(reshade::api::device *dev) {

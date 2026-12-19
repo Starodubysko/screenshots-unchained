@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -140,6 +141,48 @@ bool read_int(reshade::api::effect_runtime *rt, const char *key, int &val, int l
     return true;
 }
 
+bool parse_ascii_float(const std::string &t, float &out) {
+    if (t.empty()) {
+        return false;
+    }
+    const char *begin = t.data();
+    const char *end = begin + t.size();
+    if (*begin == '+') {
+        ++begin;
+        if (begin == end || *begin == '+' || *begin == '-') {
+            return false;
+        }
+    }
+    float v = 0.0f;
+    const auto res = std::from_chars(begin, end, v);
+    if (res.ec != std::errc{} || res.ptr != end || !std::isfinite(v)) {
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+bool parse_ascii_double(const std::string &t, double &out) {
+    if (t.empty()) {
+        return false;
+    }
+    const char *begin = t.data();
+    const char *end = begin + t.size();
+    if (*begin == '+') {
+        ++begin;
+        if (begin == end || *begin == '+' || *begin == '-') {
+            return false;
+        }
+    }
+    double v = 0.0;
+    const auto res = std::from_chars(begin, end, v);
+    if (res.ec != std::errc{} || res.ptr != end || !std::isfinite(v)) {
+        return false;
+    }
+    out = v;
+    return true;
+}
+
 bool read_float(reshade::api::effect_runtime *rt, const char *key, float &val, float lo, float hi) {
     char buf[64] = {};
     size_t sz = sizeof(buf) - 1u;
@@ -148,23 +191,18 @@ bool read_float(reshade::api::effect_runtime *rt, const char *key, float &val, f
     }
     buf[std::min(sz, sizeof(buf) - 1u)] = '\0';
     const std::string t = trim_ascii_ws(buf);
-    if (t.empty()) {
-        return false;
-    }
-    errno = 0;
-    char *end = nullptr;
-    const float v = std::strtof(t.c_str(), &end);
-    if (errno == ERANGE || end != t.c_str() + t.size() || !std::isfinite(v)) {
+    float v = 0.0f;
+    if (!parse_ascii_float(t, v)) {
         return false;
     }
     val = std::clamp(v, lo, hi);
     return true;
 }
 
-bool read_bool(reshade::api::effect_runtime *rt, const char *key, bool &val) {
+bool read_bool_from_section(reshade::api::effect_runtime *rt, const char *section, const char *key, bool &val) {
     char buf[64] = {};
     size_t sz = sizeof(buf) - 1u;
-    if (!rs_get_value(rt, kConfigSection, key, buf, &sz)) {
+    if (!rs_get_value(rt, section, key, buf, &sz)) {
         return false;
     }
     buf[std::min(sz, sizeof(buf) - 1u)] = '\0';
@@ -191,6 +229,10 @@ bool read_bool(reshade::api::effect_runtime *rt, const char *key, bool &val) {
     return false;
 }
 
+bool read_bool(reshade::api::effect_runtime *rt, const char *key, bool &val) {
+    return read_bool_from_section(rt, kConfigSection, key, val);
+}
+
 void write_settings_to_ini(const Settings &s, reshade::api::effect_runtime *rt) {
     if (!has_reshade_host()) {
         return;
@@ -211,7 +253,6 @@ void write_settings_to_ini(const Settings &s, reshade::api::effect_runtime *rt) 
     rs_set_value(rt, kConfigSection, "CaptureAltMode", static_cast<int>(s.capture_alt_mode));
     rs_set_value(rt, kConfigSection, "OutputDir", s.output_dir_utf8.c_str());
 
-    rs_set_value(rt, kConfigSection, "ViewfinderMode", static_cast<int>(s.viewfinder_mode));
     rs_set_value(rt, kConfigSection, "ToneCurve", static_cast<int>(s.tone_curve));
     rs_set_value(rt, kConfigSection, "ExposureEV", s.exposure_ev);
     rs_set_value(rt, kConfigSection, "ReferenceWhiteNits", s.paper_white_nits);
@@ -265,10 +306,8 @@ bool read_depth_preproc_bool(reshade::api::effect_runtime *rt, const char *name,
     if (t.empty()) {
         return fallback;
     }
-    errno = 0;
-    char *end = nullptr;
-    const double v = std::strtod(t.c_str(), &end);
-    if (errno != ERANGE && end != t.c_str() && trim_ascii_ws(end).empty()) {
+    double v = 0.0;
+    if (parse_ascii_double(t, v)) {
         return (v != 0.0);
     }
     const std::string low = ascii_lower(t);
@@ -287,18 +326,16 @@ float read_depth_preproc_float(reshade::api::effect_runtime *rt, const char *nam
     if (buf[0] == '\0') {
         return fallback;
     }
-    const std::string t = trim_ascii_ws(buf);
+    std::string t = trim_ascii_ws(buf);
     if (t.empty()) {
         return fallback;
     }
-    errno = 0;
-    char *end = nullptr;
-    const float v = std::strtof(t.c_str(), &end);
-    if (errno == ERANGE || end == t.c_str() || !std::isfinite(v)) {
-        return fallback;
+    if (t.back() == 'f' || t.back() == 'F') {
+        t.pop_back();
+        t = trim_ascii_ws(std::move(t));
     }
-    const std::string tail = trim_ascii_ws(end);
-    if (!tail.empty() && tail != "f" && tail != "F") {
+    float v = 0.0f;
+    if (!parse_ascii_float(t, v)) {
         return fallback;
     }
     return v;
@@ -347,7 +384,7 @@ Settings sanitize_settings(Settings s) {
 
     const int sdr_exp = std::clamp(static_cast<int>(s.sdr_export_format), 0, 6);
     const ExportFormat sdr_fmt_enum = static_cast<ExportFormat>(sdr_exp);
-    s.sdr_export_format = is_sdr_export_format(sdr_fmt_enum)
+    s.sdr_export_format = is_valid_sdr_export_format(sdr_fmt_enum)
         ? sdr_fmt_enum
         : ExportFormat::PngSdr16;
 
@@ -357,7 +394,6 @@ Settings sanitize_settings(Settings s) {
     s.sdr_copy_format = static_cast<SdrCopyFormat>(std::clamp(static_cast<int>(s.sdr_copy_format), 0, 2));
     s.sdr_copy_depth = static_cast<SdrCopyDepth>(std::clamp(static_cast<int>(s.sdr_copy_depth), 0, 2));
 
-    s.capture_vk = std::clamp(s.capture_vk, 0x08, 0xFE);
     if (is_forbidden_capture_vk(s.capture_vk)) {
         s.capture_vk = VK_SNAPSHOT;
     }
@@ -535,6 +571,7 @@ bool read_reshade_screenshot_key(reshade::api::effect_runtime *rt, ReShadeKeyBin
     if (!rs_get_value(rt, "INPUT", "KeyScreenshot", buf, &sz)) {
         return false;
     }
+    sz = std::min(sz, sizeof(buf));
     return parse_reshade_key_binding(buf, sz, out);
 }
 
@@ -545,7 +582,7 @@ bool read_reshade_overlay_key(reshade::api::effect_runtime *rt, ReShadeKeyBindin
         return false;
     }
     bool force_mods = true;
-    if (rs_get_value(rt, "INPUT", "ForceShortcutModifiers", force_mods)) {
+    if (read_bool_from_section(rt, "INPUT", "ForceShortcutModifiers", force_mods)) {
         out_force_modifiers = force_mods;
     }
     char buf[64] = {};
@@ -554,6 +591,7 @@ bool read_reshade_overlay_key(reshade::api::effect_runtime *rt, ReShadeKeyBindin
         out = ReShadeKeyBinding{VK_HOME, false, false, false};
         return true;
     }
+    sz = std::min(sz, sizeof(buf));
     bool all_ws = true;
     for (size_t i = 0; i < sz; ++i) {
         const unsigned char c = static_cast<unsigned char>(buf[i]);
@@ -639,7 +677,7 @@ void load_settings(reshade::api::effect_runtime *rt) {
 
     int sdr_exp = static_cast<int>(s.sdr_export_format);
     read_int(rt, "SdrExportFormat", sdr_exp, 0, 6);
-    if (is_sdr_export_format(static_cast<ExportFormat>(sdr_exp))) {
+    if (is_valid_sdr_export_format(static_cast<ExportFormat>(sdr_exp))) {
         s.sdr_export_format = static_cast<ExportFormat>(sdr_exp);
     }
 
@@ -669,9 +707,9 @@ void load_settings(reshade::api::effect_runtime *rt) {
     read_int(rt, "SdrCopyDepth", sdr_dep, 0, 2);
     s.sdr_copy_depth = static_cast<SdrCopyDepth>(sdr_dep);
 
-    read_int(rt, "CaptureKey", s.capture_vk, 0x08, 0xFE);
-    if (is_forbidden_capture_vk(s.capture_vk)) {
-        s.capture_vk = VK_SNAPSHOT;
+    int cap_vk = s.capture_vk;
+    if (read_int(rt, "CaptureKey", cap_vk, std::numeric_limits<int>::min(), std::numeric_limits<int>::max())) {
+        s.capture_vk = is_forbidden_capture_vk(cap_vk) ? VK_SNAPSHOT : cap_vk;
     }
     read_bool(rt, "CaptureCtrl", s.capture_ctrl);
     read_bool(rt, "CaptureShift", s.capture_shift);
@@ -683,12 +721,13 @@ void load_settings(reshade::api::effect_runtime *rt) {
 
     std::string dir_raw;
     if (rs_get_string_buffer(rt, kConfigSection, "OutputDir", dir_raw) && !dir_raw.empty()) {
+        // ReShade splits INI values on commas into NUL-delimited tokens; rejoin before normalizing.
+        while (!dir_raw.empty() && dir_raw.back() == '\0') {
+            dir_raw.pop_back();
+        }
+        std::replace(dir_raw.begin(), dir_raw.end(), '\0', ',');
         s.output_dir_utf8 = normalize_output_dir_input(dir_raw);
     }
-
-    int mode = static_cast<int>(s.viewfinder_mode);
-    read_int(rt, "ViewfinderMode", mode, 0, 3);
-    s.viewfinder_mode = static_cast<ViewfinderMode>(mode);
 
     int curve = static_cast<int>(s.tone_curve);
     read_int(rt, "ToneCurve", curve, 0, 2);

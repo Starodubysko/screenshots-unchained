@@ -211,6 +211,19 @@ void run_color_math_tests() {
         const float neg_rev = linearize_depth_value(0.5f, true, false, 1000.0f, -0.5f);
         check(std::fabs(neg_std - mid_std) < 1e-6f && std::fabs(neg_rev - mid_rev) < 1e-6f,
               "Depth linearization falls back to multiplier 1.0 on negative multiplier");
+        check(std::fabs(linearize_depth_value(0.5f, false, false, 1.0f) - 0.5f) < 1e-6f,
+              "Depth linearization handles far_plane == 1.0 cleanly");
+        const float qnan_d = std::numeric_limits<float>::quiet_NaN();
+        const float inf_d = std::numeric_limits<float>::infinity();
+        for (float bad_far : {0.0f, -5.0f, qnan_d, inf_d}) {
+            const float fb = linearize_depth_value(0.5f, false, false, bad_far);
+            check(std::fabs(fb - mid_std) < 1e-6f,
+                  "Depth linearization falls back to far_plane 1000 on invalid far_plane");
+        }
+        const float pole_d = 1000.0f / 999.0f;
+        const float pole_out = linearize_depth_value(pole_d, false, false, 1000.0f);
+        check(std::isfinite(pole_out) && pole_out == 1.0f,
+              "Depth linearization handles zero denominator without NaN/Inf");
     }
 
     const float3 oob = {120.0f, 40.0f, -20.0f};
@@ -395,6 +408,26 @@ void run_color_math_tests() {
             check(std::isfinite(tm.x) && std::isfinite(tm.y) && std::isfinite(tm.z) &&
                   min3_scalar(tm) >= 0.0f && max3_scalar(tm) <= 1.0f,
                   "Tone curves sanitize NaN/Inf cleanly");
+
+            const float3 hi_ev = tonemap_linear_sdr({203.0f, 203.0f, 203.0f}, curve, 200.0f, 203.0f, 1000.0f);
+            const float3 lo_ev = tonemap_linear_sdr({203.0f, 203.0f, 203.0f}, curve, -200.0f, 203.0f, 1000.0f);
+            check(std::isfinite(hi_ev.x) && hi_ev.x > 0.99f && hi_ev.x <= 1.0f &&
+                  std::isfinite(lo_ev.x) && lo_ev.x >= 0.0f && lo_ev.x < 1e-4f,
+                  "Tone curves clamp extreme finite exposure_ev without Inf/black collapse");
+
+            const float3 huge_pk = tonemap_linear_sdr({203.0f, 203.0f, 203.0f}, curve, 0.0f, 1.0f, 1e38f);
+            check(std::isfinite(huge_pk.x) && huge_pk.x > 0.05f && huge_pk.x <= 1.0f,
+                  "Tone curves clamp extreme reported_peak_nits without NaN/black collapse");
+
+            for (float bad_p : {qnan, pinf, ninf, -10.0f, 0.0f}) {
+                const float3 t1 = tonemap_linear_sdr({100.0f, 50.0f, 25.0f}, curve, bad_p, 203.0f, 1000.0f);
+                const float3 t2 = tonemap_linear_sdr({100.0f, 50.0f, 25.0f}, curve, 0.0f, bad_p, 1000.0f);
+                const float3 t3 = tonemap_linear_sdr({100.0f, 50.0f, 25.0f}, curve, 0.0f, 203.0f, bad_p);
+                check(std::isfinite(t1.x) && min3_scalar(t1) >= 0.0f && max3_scalar(t1) <= 1.0f &&
+                      std::isfinite(t2.x) && min3_scalar(t2) >= 0.0f && max3_scalar(t2) <= 1.0f &&
+                      std::isfinite(t3.x) && min3_scalar(t3) >= 0.0f && max3_scalar(t3) <= 1.0f,
+                      "Tone curves sanitize non-finite and non-positive parameters");
+            }
         }
     }
 
@@ -447,6 +480,68 @@ void run_color_math_tests() {
             check(std::fabs(half_to_float(float_to_half(sv)) - sv) == 0.0f, "FP16 subnormal exact roundtrip");
         }
         check(float_to_half(std::ldexp(1.0f, -26)) == 0x0000u, "float_to_half deep underflow flushes to +0");
+    }
+
+    {
+        const float3 test_srgb[] = {
+            {0.0f, 0.0f, 0.0f},
+            {1.0f, 1.0f, 1.0f},
+            {0.5f, 0.5f, 0.5f},
+            {0.25f, 0.60f, 0.90f},
+            {0.85f, 0.15f, 0.40f},
+        };
+        for (float pw : {80.0f, 203.0f, 400.0f}) {
+            const float3 pq_blk = reencode_srgb_to_hdr10_pq({0.0f, 0.0f, 0.0f}, pw);
+            const float3 sc_blk = reencode_srgb_to_scrgb({0.0f, 0.0f, 0.0f}, pw);
+            check(pq_blk.x == 0.0f && pq_blk.y == 0.0f && pq_blk.z == 0.0f &&
+                  sc_blk.x == 0.0f && sc_blk.y == 0.0f && sc_blk.z == 0.0f,
+                  "HDR preview reencode maps pure black to exact 0");
+
+            const float3 pq_wht = reencode_srgb_to_hdr10_pq({1.0f, 1.0f, 1.0f}, pw);
+            const float exp_pq_wht = nits_to_pq(pw);
+            check(std::fabs(pq_wht.x - exp_pq_wht) < 1e-4f &&
+                  std::fabs(pq_wht.y - exp_pq_wht) < 1e-4f &&
+                  std::fabs(pq_wht.z - exp_pq_wht) < 1e-4f,
+                  "reencode_srgb_to_hdr10_pq maps white to paper_white_nits in PQ");
+
+            const float3 sc_wht = reencode_srgb_to_scrgb({1.0f, 1.0f, 1.0f}, pw);
+            const float exp_sc_wht = pw / kScRgbUnitNits;
+            check(std::fabs(sc_wht.x - exp_sc_wht) < 1e-5f &&
+                  std::fabs(sc_wht.y - exp_sc_wht) < 1e-5f &&
+                  std::fabs(sc_wht.z - exp_sc_wht) < 1e-5f,
+                  "reencode_srgb_to_scrgb maps white to paper_white_nits / 80");
+
+            for (const float3 &c : test_srgb) {
+                const float3 pq = reencode_srgb_to_hdr10_pq(c, pw);
+                const float3 rt_pq_lin = bt2020_to_bt709(pq_to_nits3(pq)) * (1.0f / pw);
+                const float3 rt_pq_srgb = linear_to_srgb(rt_pq_lin);
+                check(std::fabs(rt_pq_srgb.x - c.x) < 2e-3f &&
+                      std::fabs(rt_pq_srgb.y - c.y) < 2e-3f &&
+                      std::fabs(rt_pq_srgb.z - c.z) < 2e-3f,
+                      "reencode_srgb_to_hdr10_pq round-trips accurately");
+
+                const float3 sc = reencode_srgb_to_scrgb(c, pw);
+                const float3 rt_sc_srgb = linear_to_srgb(sc * (kScRgbUnitNits / pw));
+                check(std::fabs(rt_sc_srgb.x - c.x) < 1e-5f &&
+                      std::fabs(rt_sc_srgb.y - c.y) < 1e-5f &&
+                      std::fabs(rt_sc_srgb.z - c.z) < 1e-5f,
+                      "reencode_srgb_to_scrgb round-trips accurately");
+            }
+        }
+
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float ninf = -std::numeric_limits<float>::infinity();
+        const float3 bad_rgb{qnan, pinf, ninf};
+        for (float bad_pw : {qnan, pinf, ninf, -50.0f, 0.0f, 203.0f, 1e30f}) {
+            const float3 pq_bad = reencode_srgb_to_hdr10_pq(bad_rgb, bad_pw);
+            const float3 sc_bad = reencode_srgb_to_scrgb(bad_rgb, bad_pw);
+            check(std::isfinite(pq_bad.x) && std::isfinite(pq_bad.y) && std::isfinite(pq_bad.z) &&
+                  min3_scalar(pq_bad) >= 0.0f && max3_scalar(pq_bad) <= 1.0f &&
+                  std::isfinite(sc_bad.x) && std::isfinite(sc_bad.y) && std::isfinite(sc_bad.z) &&
+                  min3_scalar(sc_bad) >= 0.0f,
+                  "HDR preview reencode sanitizes NaN/Inf color and paper_white_nits");
+        }
     }
 }
 

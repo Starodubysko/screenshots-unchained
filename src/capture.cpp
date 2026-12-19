@@ -227,6 +227,20 @@ void update_staging_vram_counter_locked() {
     g_staging_vram_bytes.store(total, std::memory_order_relaxed);
 }
 
+const char *depth_not_saved_reason(DepthCaptureStatus status) noexcept {
+    switch (status) {
+    case DepthCaptureStatus::EffectsOff:      return "(effects off, set DepthCopyBeforeClears=1)";
+    case DepthCaptureStatus::MsaaUnsupported: return "(MSAA depth unsupported)";
+    case DepthCaptureStatus::NoDepthSrv:      return "(no depth buffer found)";
+    case DepthCaptureStatus::PipelineInit:
+    case DepthCaptureStatus::StagingAlloc:    return "(GPU copy failed)";
+    case DepthCaptureStatus::MapFailed:       return "(readback failed)";
+    case DepthCaptureStatus::UnsupportedApi:  return "(DirectX 11 or 12 required)";
+    case DepthCaptureStatus::EncodeFailed:    return "(encode failed)";
+    default:                                  return "(no depth buffer found)";
+    }
+}
+
 void worker_loop() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     const DWORD my_tid = GetCurrentThreadId();
@@ -240,7 +254,8 @@ void worker_loop() {
                     return g_worker_stop || g_worker_tid != my_tid || !g_job_queue.empty();
                 });
             }
-            if (g_job_queue.empty()) {
+            const bool superseded = (g_worker_tid != my_tid) && g_worker_started;
+            if (g_job_queue.empty() || superseded) {
                 // Release the pinned module refcount once idle without touching a newer worker's handle.
                 if (g_worker_tid == my_tid) {
                     if (g_worker_handle != nullptr) {
@@ -250,7 +265,7 @@ void worker_loop() {
                     g_worker_tid = 0;
                     g_worker_started = false;
                 }
-                g_queue_depth.store(0u, std::memory_order_relaxed);
+                g_queue_depth.store(static_cast<uint32_t>(g_job_queue.size()), std::memory_order_relaxed);
                 return;
             }
             job = std::move(g_job_queue.front());
@@ -276,11 +291,11 @@ void worker_loop() {
             ok = encode_and_write_capture(job.raw, job.opts, bn, stats, err);
         } catch (const std::bad_alloc &) {
             caught_oom = true;
-            err = "not enough memory while encoding image";
+            err = "not enough memory to encode image";
         } catch (const std::exception &e) {
             err = e.what();
         } catch (...) {
-            err = "unexpected capture exception";
+            err = "unexpected capture error";
         }
 
         if (ok) {
@@ -290,15 +305,11 @@ void worker_loop() {
             const std::string fname = path_to_utf8(saved_name);
             const double mb = static_cast<double>(stats.primary_bytes) / (1024.0 * 1024.0);
             const bool is_exr = (job.opts.export_format == ExportFormat::ExrHdr16);
-            const char *z_note = "";
-            if (is_exr && stats.wrote_depth_z) {
-                z_note = " + Z";
-            } else if (job.opts.include_depth && !stats.wrote_depth_z && stats.depth_copy_error.empty()) {
-                z_note = ", no depth";
-            }
+            const char *z_note = (is_exr && stats.wrote_depth_z) ? " + Z" : "";
             const bool has_sdr_err = !stats.sdr_copy_error.empty();
             const bool has_depth_err = !stats.depth_copy_error.empty();
-            const bool has_warning = has_sdr_err || has_depth_err;
+            const bool depth_not_saved = job.opts.include_depth && !stats.wrote_depth_z;
+            const bool has_warning = has_sdr_err || has_depth_err || depth_not_saved;
             const bool has_companions = (stats.sdr_copy_bytes > 0) || (stats.depth_copy_bytes > 0);
 
             std::string msg = "Saved ";
@@ -325,12 +336,15 @@ void worker_loop() {
                     msg += part;
                 }
                 if (has_sdr_err) {
-                    msg += "; SDR copy failed: ";
+                    msg += "; SDR copy failed, ";
                     msg += stats.sdr_copy_error;
                 }
                 if (has_depth_err) {
-                    msg += "; Depth map failed: ";
+                    msg += ", depth not saved, ";
                     msg += stats.depth_copy_error;
+                } else if (depth_not_saved) {
+                    msg += ", depth not saved ";
+                    msg += depth_not_saved_reason(job.depth_status);
                 }
             }
             set_status(msg, false, has_warning);
@@ -1269,20 +1283,6 @@ const char *capture_error_stage_label(CaptureErrorStage stage) {
     case CaptureErrorStage::EncodeSdrCopy:      return "EncodeSdrCopy";
     case CaptureErrorStage::EncodeDepthCopy:    return "EncodeDepthCopy";
     default:                                    return "None";
-    }
-}
-
-const char *depth_capture_status_label(DepthCaptureStatus status) noexcept {
-    switch (status) {
-    case DepthCaptureStatus::Ok:             return "Ok";
-    case DepthCaptureStatus::UnsupportedApi: return "UnsupportedApi";
-    case DepthCaptureStatus::EffectsOff:     return "EffectsOff";
-    case DepthCaptureStatus::NoDepthSrv:     return "NoDepthSrv";
-    case DepthCaptureStatus::PipelineInit:   return "PipelineInit";
-    case DepthCaptureStatus::StagingAlloc:   return "StagingAlloc";
-    case DepthCaptureStatus::MapFailed:      return "MapFailed";
-    case DepthCaptureStatus::EncodeFailed:   return "EncodeFailed";
-    default:                                 return "Off";
     }
 }
 

@@ -47,9 +47,10 @@ struct DetourGuard {
 void record_mh_error(MH_STATUS st);
 bool is_hooks_removing() noexcept;
 bool is_target_hooked_locked(void *target);
+bool is_target_disabled_locked(void *target);
+void mark_target_disabled_locked(void *target);
 bool try_reuse_existing_hook_locked(void *target);
 void register_hook_target_locked(void *target);
-bool unregister_hook_target_locked(void *target);
 bool is_non_nvidia_active_gpu() noexcept;
 
 template <typename Fn>
@@ -120,6 +121,7 @@ void get_nvapi_hdr_state(int &out_mode, bool &out_explicit_off) noexcept;
 void clear_swapchain_hook_flags_locked();
 void reset_swapchain_hook_state_locked();
 void release_swapchain_runtime_state();
+void probe_initial_display_metrics(bool allow_load_library);
 void fill_swapchain_telemetry(HookTelemetry &out);
 
 } // namespace su::hooks

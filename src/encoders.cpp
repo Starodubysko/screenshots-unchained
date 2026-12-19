@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -57,6 +58,7 @@ void parallel_for_rows(uint32_t height, uint32_t max_threads, Fn &&fn) {
     };
 
     const uint32_t chunk = (height / threads) + ((height % threads != 0u) ? 1u : 0u);
+    bool spawn_failed = false;
     try {
         for (uint32_t tid = 1; tid < threads; ++tid) {
             const uint32_t y0 = tid * chunk;
@@ -74,10 +76,11 @@ void parallel_for_rows(uint32_t height, uint32_t max_threads, Fn &&fn) {
             });
         }
     } catch (...) {
+        spawn_failed = true;
         capture_err();
     }
 
-    if (!first_err) {
+    if (!spawn_failed) {
         try {
             fn(0u, 0u, std::min(height, chunk));
         } catch (...) {
@@ -156,6 +159,15 @@ struct BelowNormalJxlPool {
         }
         pool->cv_.notify_all();
 
+        // Wait for all workers before unwinding so JxlEncoder outlives every active callback.
+        struct DoneWaitGuard {
+            BelowNormalJxlPool *owner;
+            ~DoneWaitGuard() {
+                std::unique_lock<std::mutex> lock(owner->mutex_);
+                owner->done_cv_.wait(lock, [this] { return owner->workers_remaining_ == 0u; });
+            }
+        } wait_guard{pool};
+
         for (;;) {
             const uint32_t idx = pool->cur_next_.fetch_add(1u, std::memory_order_relaxed);
             if (idx >= end_range) {
@@ -164,8 +176,6 @@ struct BelowNormalJxlPool {
             func(jpegxl_opaque, idx, 0u);
         }
 
-        std::unique_lock<std::mutex> lock(pool->mutex_);
-        pool->done_cv_.wait(lock, [pool] { return pool->workers_remaining_ == 0u; });
         return JXL_PARALLEL_RET_SUCCESS;
     }
 
@@ -473,12 +483,21 @@ bool compress_png_scanlines(
         return false;
     }
     const size_t filtered_total = filtered_stride * height;
-    const mz_ulong max_mz = std::numeric_limits<mz_ulong>::max();
-    if (filtered_total > static_cast<size_t>(max_mz) ||
-        static_cast<size_t>(mz_compressBound(static_cast<mz_ulong>(filtered_total))) == 0) {
+    const uint64_t max_mz = static_cast<uint64_t>(std::numeric_limits<mz_ulong>::max());
+    if (static_cast<uint64_t>(filtered_total) > max_mz) {
         error = "PNG stream exceeds 32-bit zlib buffer limit";
         return false;
     }
+    const uint64_t deflate_bound64 =
+        128ull + static_cast<uint64_t>(filtered_total) +
+        ((static_cast<uint64_t>(filtered_total) / (31ull * 1024ull)) + 1ull) * 5ull;
+    if (deflate_bound64 > max_mz) {
+        error = "PNG stream exceeds 32-bit zlib buffer limit";
+        return false;
+    }
+    const mz_ulong raw_bound = mz_compressBound(static_cast<mz_ulong>(filtered_total));
+    const mz_ulong bound_cap = static_cast<mz_ulong>(
+        std::max<uint64_t>(deflate_bound64, static_cast<uint64_t>(raw_bound)));
 
     std::vector<uint8_t> filtered(filtered_total);
 
@@ -527,7 +546,7 @@ bool compress_png_scanlines(
         }
     });
 
-    mz_ulong bound = mz_compressBound(static_cast<mz_ulong>(filtered.size()));
+    mz_ulong bound = bound_cap;
     out_zlib.resize(bound);
     const int zres = mz_compress2(
         out_zlib.data(),
@@ -1292,14 +1311,12 @@ bool encode_exr_fp16_impl(
         ~FreeMemGuard() { std::free(ptr); }
     } mem_guard{exr_mem};
 
-    if (exr_size == 0 || exr_mem == nullptr) {
+    if (exr_size == 0 || exr_mem == nullptr || terr != nullptr ||
+        static_cast<std::ptrdiff_t>(exr_size) < 0) {
         io.stage = EncodeErrorStage::CodecEncode;
         error = terr ? terr : "EXR serialization failed";
         FreeEXRErrorMessage(terr);
         return false;
-    }
-    if (terr != nullptr) {
-        FreeEXRErrorMessage(terr);
     }
 
     return write_bytes_atomic(path, exr_mem, exr_size, io, error);
