@@ -18,7 +18,7 @@ namespace su::test {
 using namespace su::color;
 
 void run_exr_and_depth_tests() {
-    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / L"su_unit_tests_exr_depth";
+    const std::filesystem::path tmp_dir = make_unique_test_dir(L"su_unit_tests_exr_depth");
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
     std::filesystem::create_directories(tmp_dir, ec);
@@ -86,33 +86,36 @@ void run_exr_and_depth_tests() {
 
             EXRImage img{};
             InitEXRImage(&img);
-            check(LoadEXRImageFromFile(&img, &hdr, exr_u8.c_str(), &perr) == TINYEXR_SUCCESS, "EXR image reload");
-            const size_t px_count = static_cast<size_t>(raw.width) * raw.height;
-            const uint16_t *pb = reinterpret_cast<const uint16_t *>(img.images[0]);
-            const uint16_t *pg = reinterpret_cast<const uint16_t *>(img.images[1]);
-            const uint16_t *pr = reinterpret_cast<const uint16_t *>(img.images[2]);
-            const float px0 = half_to_float(pr[0]);
-            const float px1 = half_to_float(pr[1]);
-            const float px2 = half_to_float(pr[2]);
-            check(std::fabs(px0 - 1.0f) < 1e-3f, "EXR 203 nits == 1.0 linear");
-            check(std::fabs(px1 - (1000.0f / 203.0f)) < 2e-2f, "EXR 1000 nits == 4.926 linear");
-            check(px2 == 0.0f, "EXR NaN pixel sanitized to 0");
+            const bool img_ok = LoadEXRImageFromFile(&img, &hdr, exr_u8.c_str(), &perr) == TINYEXR_SUCCESS;
+            check(img_ok && img.images != nullptr, "EXR image reload");
+            if (img_ok && img.images != nullptr) {
+                const size_t px_count = static_cast<size_t>(raw.width) * raw.height;
+                const uint16_t *pb = reinterpret_cast<const uint16_t *>(img.images[0]);
+                const uint16_t *pg = reinterpret_cast<const uint16_t *>(img.images[1]);
+                const uint16_t *pr = reinterpret_cast<const uint16_t *>(img.images[2]);
+                const float px0 = half_to_float(pr[0]);
+                const float px1 = half_to_float(pr[1]);
+                const float px2 = half_to_float(pr[2]);
+                check(std::fabs(px0 - 1.0f) < 1e-3f, "EXR 203 nits == 1.0 linear");
+                check(std::fabs(px1 - (1000.0f / 203.0f)) < 2e-2f, "EXR 1000 nits == 4.926 linear");
+                check(px2 == 0.0f, "EXR NaN pixel sanitized to 0");
 
-            if (comp_idx == 0) {
-                ref_b.assign(pb, pb + px_count);
-                ref_g.assign(pg, pg + px_count);
-                ref_r.assign(pr, pr + px_count);
-            } else {
-                check(std::memcmp(pb, ref_b.data(), px_count * 2u) == 0 &&
-                      std::memcmp(pg, ref_g.data(), px_count * 2u) == 0 &&
-                      std::memcmp(pr, ref_r.data(), px_count * 2u) == 0,
-                      "EXR 3-channel HALF RGB is bit-exact lossless across PIZ/ZIP/PXR24");
+                if (comp_idx == 0) {
+                    ref_b.assign(pb, pb + px_count);
+                    ref_g.assign(pg, pg + px_count);
+                    ref_r.assign(pr, pr + px_count);
+                } else {
+                    check(std::memcmp(pb, ref_b.data(), px_count * 2u) == 0 &&
+                          std::memcmp(pg, ref_g.data(), px_count * 2u) == 0 &&
+                          std::memcmp(pr, ref_r.data(), px_count * 2u) == 0,
+                          "EXR 3-channel HALF RGB is bit-exact lossless across PIZ/ZIP/PXR24");
+                }
+                FreeEXRImage(&img);
             }
 
             const uint64_t raw_payload = static_cast<uint64_t>(raw.width) * raw.height * 6u;
             check(stats.primary_bytes < raw_payload, "EXR compression reduced size");
 
-            FreeEXRImage(&img);
             FreeEXRHeader(&hdr);
         }
     }
@@ -144,13 +147,16 @@ void run_exr_and_depth_tests() {
         check(cs_val == "ACEScg", "EXR colorspace attribute is ACEScg");
         EXRImage img{};
         InitEXRImage(&img);
-        check(LoadEXRImageFromFile(&img, &hdr, exr_u8.c_str(), &perr) == TINYEXR_SUCCESS, "ACEScg EXR reload");
-        const float r0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[2])[0]);
-        const float g0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[1])[0]);
-        const float3 expected = bt709_to_acescg({1.0f, 1.0f, 1.0f});
-        check(std::fabs(r0 - expected.x) < 1e-2f && std::fabs(g0 - expected.y) < 1e-2f,
-              "ACEScg EXR converts 203-nit neutral accurately");
-        FreeEXRImage(&img);
+        const bool img_ok = LoadEXRImageFromFile(&img, &hdr, exr_u8.c_str(), &perr) == TINYEXR_SUCCESS;
+        check(img_ok && img.images != nullptr, "ACEScg EXR reload");
+        if (img_ok && img.images != nullptr) {
+            const float r0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[2])[0]);
+            const float g0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[1])[0]);
+            const float3 expected = bt709_to_acescg({1.0f, 1.0f, 1.0f});
+            check(std::fabs(r0 - expected.x) < 1e-2f && std::fabs(g0 - expected.y) < 1e-2f,
+                  "ACEScg EXR converts 203-nit neutral accurately");
+            FreeEXRImage(&img);
+        }
         FreeEXRHeader(&hdr);
     }
 
@@ -206,40 +212,42 @@ void run_exr_and_depth_tests() {
 
             EXRImage img{};
             InitEXRImage(&img);
-            check(LoadEXRImageFromFile(&img, &hdr, exr_u8.c_str(), &perr) == TINYEXR_SUCCESS, "EXR+Z image reload");
-            const uint16_t *pb = reinterpret_cast<const uint16_t *>(img.images[0]);
-            const uint16_t *pg = reinterpret_cast<const uint16_t *>(img.images[1]);
-            const uint16_t *pr = reinterpret_cast<const uint16_t *>(img.images[2]);
-            const float *pz = reinterpret_cast<const float *>(img.images[3]);
-            check(std::fabs(half_to_float(pr[0]) - 1.0f) < 1e-3f &&
-                  std::fabs(half_to_float(pr[1]) - (1000.0f / 203.0f)) < 2e-2f,
-                  "EXR+Z preserves RGB HDR values");
+            const bool img_ok = LoadEXRImageFromFile(&img, &hdr, exr_u8.c_str(), &perr) == TINYEXR_SUCCESS;
+            check(img_ok && img.images != nullptr, "EXR+Z image reload");
+            if (img_ok && img.images != nullptr) {
+                const uint16_t *pb = reinterpret_cast<const uint16_t *>(img.images[0]);
+                const uint16_t *pg = reinterpret_cast<const uint16_t *>(img.images[1]);
+                const uint16_t *pr = reinterpret_cast<const uint16_t *>(img.images[2]);
+                const float *pz = reinterpret_cast<const float *>(img.images[3]);
+                check(std::fabs(half_to_float(pr[0]) - 1.0f) < 1e-3f &&
+                      std::fabs(half_to_float(pr[1]) - (1000.0f / 203.0f)) < 2e-2f,
+                      "EXR+Z preserves RGB HDR values");
 
-            if (comp_idx == 0) {
-                ref_b.assign(pb, pb + px_count);
-                ref_g.assign(pg, pg + px_count);
-                ref_r.assign(pr, pr + px_count);
-            } else {
-                check(std::memcmp(pb, ref_b.data(), px_count * 2u) == 0 &&
-                      std::memcmp(pg, ref_g.data(), px_count * 2u) == 0 &&
-                      std::memcmp(pr, ref_r.data(), px_count * 2u) == 0,
-                      "EXR+Z RGB is bit-exact lossless across PIZ/ZIP/PXR24");
-            }
-
-            bool z_bit_exact = true;
-            for (size_t i = 0; i < px_count; ++i) {
-                const float exp_z = round_depth_fp24(raw_z.depth_z[i]);
-                uint32_t got_b = 0, exp_b = 0;
-                std::memcpy(&got_b, &pz[i], 4);
-                std::memcpy(&exp_b, &exp_z, 4);
-                if (got_b != exp_b) {
-                    z_bit_exact = false;
-                    break;
+                if (comp_idx == 0) {
+                    ref_b.assign(pb, pb + px_count);
+                    ref_g.assign(pg, pg + px_count);
+                    ref_r.assign(pr, pr + px_count);
+                } else {
+                    check(std::memcmp(pb, ref_b.data(), px_count * 2u) == 0 &&
+                          std::memcmp(pg, ref_g.data(), px_count * 2u) == 0 &&
+                          std::memcmp(pr, ref_r.data(), px_count * 2u) == 0,
+                          "EXR+Z RGB is bit-exact lossless across PIZ/ZIP/PXR24");
                 }
-            }
-            check(z_bit_exact, "EXR+Z matches round_depth_fp24(src_z) bit-for-bit across PIZ/ZIP/PXR24");
 
-            FreeEXRImage(&img);
+                bool z_bit_exact = true;
+                for (size_t i = 0; i < px_count; ++i) {
+                    const float exp_z = round_depth_fp24(raw_z.depth_z[i]);
+                    uint32_t got_b = 0, exp_b = 0;
+                    std::memcpy(&got_b, &pz[i], 4);
+                    std::memcpy(&exp_b, &exp_z, 4);
+                    if (got_b != exp_b) {
+                        z_bit_exact = false;
+                        break;
+                    }
+                }
+                check(z_bit_exact, "EXR+Z matches round_depth_fp24(src_z) bit-for-bit across PIZ/ZIP/PXR24");
+                FreeEXRImage(&img);
+            }
             FreeEXRHeader(&hdr);
         }
 
@@ -264,13 +272,16 @@ void run_exr_and_depth_tests() {
                   "Odd-height 37x23 3-channel PXR24 EXR header valid");
             EXRImage img{};
             InitEXRImage(&img);
-            check(LoadEXRImageFromFile(&img, &hdr, u8.c_str(), &perr) == TINYEXR_SUCCESS,
+            const bool img_ok = LoadEXRImageFromFile(&img, &hdr, u8.c_str(), &perr) == TINYEXR_SUCCESS;
+            check(img_ok && img.images != nullptr,
                   "Odd-height 37x23 3-channel PXR24 EXR reload");
-            check(std::memcmp(img.images[0], ref_b.data(), px_count * 2u) == 0 &&
-                  std::memcmp(img.images[1], ref_g.data(), px_count * 2u) == 0 &&
-                  std::memcmp(img.images[2], ref_r.data(), px_count * 2u) == 0,
-                  "Odd-height 37x23 3-channel PXR24 RGB is bit-exact");
-            FreeEXRImage(&img);
+            if (img_ok && img.images != nullptr && ref_b.size() == px_count && ref_g.size() == px_count && ref_r.size() == px_count) {
+                check(std::memcmp(img.images[0], ref_b.data(), px_count * 2u) == 0 &&
+                      std::memcmp(img.images[1], ref_g.data(), px_count * 2u) == 0 &&
+                      std::memcmp(img.images[2], ref_r.data(), px_count * 2u) == 0,
+                      "Odd-height 37x23 3-channel PXR24 RGB is bit-exact");
+                FreeEXRImage(&img);
+            }
             FreeEXRHeader(&hdr);
 
             RawCaptureData tiny_incomp;
@@ -401,12 +412,15 @@ void run_exr_and_depth_tests() {
         check(ParseEXRHeaderFromFile(&hdr, &ver, exr_u8.c_str(), &perr) == TINYEXR_SUCCESS, "Rec.2020 EXR header");
         EXRImage img{};
         InitEXRImage(&img);
-        check(LoadEXRImageFromFile(&img, &hdr, exr_u8.c_str(), &perr) == TINYEXR_SUCCESS, "Rec.2020 EXR reload");
-        const float r0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[2])[0]);
-        const float b0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[0])[0]);
-        check(std::fabs(r0 - 1.0f) < 1e-2f, "Direct HDR10->EXR Rec.2020 R == 1.0");
-        check(std::fabs(b0 - 2.0f) < 2e-2f, "Direct HDR10->EXR Rec.2020 B == 2.0");
-        FreeEXRImage(&img);
+        const bool img_ok = LoadEXRImageFromFile(&img, &hdr, exr_u8.c_str(), &perr) == TINYEXR_SUCCESS;
+        check(img_ok && img.images != nullptr, "Rec.2020 EXR reload");
+        if (img_ok && img.images != nullptr) {
+            const float r0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[2])[0]);
+            const float b0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[0])[0]);
+            check(std::fabs(r0 - 1.0f) < 1e-2f, "Direct HDR10->EXR Rec.2020 R == 1.0");
+            check(std::fabs(b0 - 2.0f) < 2e-2f, "Direct HDR10->EXR Rec.2020 B == 2.0");
+            FreeEXRImage(&img);
+        }
         FreeEXRHeader(&hdr);
     }
 
@@ -620,26 +634,30 @@ void run_exr_and_depth_tests() {
             EXRImage img{};
             InitEXRImage(&img);
             const char *perr = nullptr;
-            check(ParseEXRVersionFromFile(&ver, u8.c_str()) == TINYEXR_SUCCESS &&
-                  ParseEXRHeaderFromFile(&hdr, &ver, u8.c_str(), &perr) == TINYEXR_SUCCESS &&
-                  LoadEXRImageFromFile(&img, &hdr, u8.c_str(), &perr) == TINYEXR_SUCCESS,
-                  "8-bit SDR EXR reloads cleanly");
+            const bool img_ok =
+                ParseEXRVersionFromFile(&ver, u8.c_str()) == TINYEXR_SUCCESS &&
+                ParseEXRHeaderFromFile(&hdr, &ver, u8.c_str(), &perr) == TINYEXR_SUCCESS &&
+                LoadEXRImageFromFile(&img, &hdr, u8.c_str(), &perr) == TINYEXR_SUCCESS;
+            check(img_ok && img.images != nullptr, "8-bit SDR EXR reloads cleanly");
             check(hdr.num_channels == 4 &&
+                  hdr.channels != nullptr &&
                   std::strcmp(hdr.channels[3].name, "Z") == 0 &&
                   hdr.channels[3].pixel_type == TINYEXR_PIXELTYPE_FLOAT,
                   "8-bit SDR EXR contains float Z channel");
-            const uint16_t *pb = reinterpret_cast<const uint16_t *>(img.images[0]);
-            const uint16_t *pg = reinterpret_cast<const uint16_t *>(img.images[1]);
-            const uint16_t *pr = reinterpret_cast<const uint16_t *>(img.images[2]);
-            const float *pz = reinterpret_cast<const float *>(img.images[3]);
-            check(half_to_float(pr[0]) == 0.0f &&
-                  std::fabs(half_to_float(pr[1]) - srgb_to_linear_scalar(128.0f / 255.0f)) < 2e-3f &&
-                  std::fabs(half_to_float(pg[1]) - srgb_to_linear_scalar(64.0f / 255.0f)) < 2e-3f &&
-                  std::fabs(half_to_float(pb[1]) - 1.0f) < 1e-3f &&
-                  std::fabs(half_to_float(pr[2]) - 1.0f) < 1e-3f &&
-                  std::fabs(pz[1] - round_depth_fp24(0.25f)) == 0.0f,
-                  "8-bit SDR EXR linearizes sRGB pixels and preserves Z accurately");
-            FreeEXRImage(&img);
+            if (img_ok && img.images != nullptr) {
+                const uint16_t *pb = reinterpret_cast<const uint16_t *>(img.images[0]);
+                const uint16_t *pg = reinterpret_cast<const uint16_t *>(img.images[1]);
+                const uint16_t *pr = reinterpret_cast<const uint16_t *>(img.images[2]);
+                const float *pz = reinterpret_cast<const float *>(img.images[3]);
+                check(half_to_float(pr[0]) == 0.0f &&
+                      std::fabs(half_to_float(pr[1]) - srgb_to_linear_scalar(128.0f / 255.0f)) < 2e-3f &&
+                      std::fabs(half_to_float(pg[1]) - srgb_to_linear_scalar(64.0f / 255.0f)) < 2e-3f &&
+                      std::fabs(half_to_float(pb[1]) - 1.0f) < 1e-3f &&
+                      std::fabs(half_to_float(pr[2]) - 1.0f) < 1e-3f &&
+                      std::fabs(pz[1] - round_depth_fp24(0.25f)) == 0.0f,
+                      "8-bit SDR EXR linearizes sRGB pixels and preserves Z accurately");
+                FreeEXRImage(&img);
+            }
             FreeEXRHeader(&hdr);
         }
 
@@ -676,20 +694,23 @@ void run_exr_and_depth_tests() {
             EXRImage img{};
             InitEXRImage(&img);
             const char *perr = nullptr;
-            check(ParseEXRVersionFromFile(&ver, u8.c_str()) == TINYEXR_SUCCESS &&
-                  ParseEXRHeaderFromFile(&hdr, &ver, u8.c_str(), &perr) == TINYEXR_SUCCESS &&
-                  LoadEXRImageFromFile(&img, &hdr, u8.c_str(), &perr) == TINYEXR_SUCCESS,
-                  "10-bit SDR EXR reloads cleanly");
-            const uint16_t *pg = reinterpret_cast<const uint16_t *>(img.images[1]);
-            const uint16_t *pr = reinterpret_cast<const uint16_t *>(img.images[2]);
-            const float *pz = reinterpret_cast<const float *>(img.images[3]);
-            const float exp_r1 = linear_sdr ? (256.0f / 1023.0f) : srgb_to_linear_scalar(256.0f / 1023.0f);
-            const float exp_g1 = linear_sdr ? (512.0f / 1023.0f) : srgb_to_linear_scalar(512.0f / 1023.0f);
-            check(std::fabs(half_to_float(pr[1]) - exp_r1) < 2e-3f &&
-                  std::fabs(half_to_float(pg[1]) - exp_g1) < 2e-3f &&
-                  std::fabs(pz[1] - round_depth_fp24(0.375f)) == 0.0f,
-                  "10-bit SDR EXR decodes linear/sRGB channels and Z accurately");
-            FreeEXRImage(&img);
+            const bool img_ok =
+                ParseEXRVersionFromFile(&ver, u8.c_str()) == TINYEXR_SUCCESS &&
+                ParseEXRHeaderFromFile(&hdr, &ver, u8.c_str(), &perr) == TINYEXR_SUCCESS &&
+                LoadEXRImageFromFile(&img, &hdr, u8.c_str(), &perr) == TINYEXR_SUCCESS;
+            check(img_ok && img.images != nullptr, "10-bit SDR EXR reloads cleanly");
+            if (img_ok && img.images != nullptr) {
+                const uint16_t *pg = reinterpret_cast<const uint16_t *>(img.images[1]);
+                const uint16_t *pr = reinterpret_cast<const uint16_t *>(img.images[2]);
+                const float *pz = reinterpret_cast<const float *>(img.images[3]);
+                const float exp_r1 = linear_sdr ? (256.0f / 1023.0f) : srgb_to_linear_scalar(256.0f / 1023.0f);
+                const float exp_g1 = linear_sdr ? (512.0f / 1023.0f) : srgb_to_linear_scalar(512.0f / 1023.0f);
+                check(std::fabs(half_to_float(pr[1]) - exp_r1) < 2e-3f &&
+                      std::fabs(half_to_float(pg[1]) - exp_g1) < 2e-3f &&
+                      std::fabs(pz[1] - round_depth_fp24(0.375f)) == 0.0f,
+                      "10-bit SDR EXR decodes linear/sRGB channels and Z accurately");
+                FreeEXRImage(&img);
+            }
             FreeEXRHeader(&hdr);
         }
 
@@ -725,25 +746,44 @@ void run_exr_and_depth_tests() {
             EXRImage img{};
             InitEXRImage(&img);
             const char *perr = nullptr;
-            check(ParseEXRVersionFromFile(&ver, u8.c_str()) == TINYEXR_SUCCESS &&
-                  ParseEXRHeaderFromFile(&hdr, &ver, u8.c_str(), &perr) == TINYEXR_SUCCESS &&
-                  LoadEXRImageFromFile(&img, &hdr, u8.c_str(), &perr) == TINYEXR_SUCCESS,
-                  "Linear FP16 SDR EXR reloads cleanly");
-            const uint16_t *pb = reinterpret_cast<const uint16_t *>(img.images[0]);
-            const uint16_t *pg = reinterpret_cast<const uint16_t *>(img.images[1]);
-            const uint16_t *pr = reinterpret_cast<const uint16_t *>(img.images[2]);
-            const float *pz = reinterpret_cast<const float *>(img.images[3]);
-            check(std::fabs(half_to_float(pr[1]) - 2.5f) < 1e-2f &&
-                  std::fabs(half_to_float(pg[1]) - 4.25f) < 2e-2f &&
-                  std::fabs(half_to_float(pb[1]) - 1.75f) < 1e-2f &&
-                  half_to_float(pr[2]) == 0.0f &&
-                  half_to_float(pg[2]) == 0.0f &&
-                  std::fabs(half_to_float(pb[2]) - 0.25f) < 1e-3f &&
-                  std::fabs(pz[2] - round_depth_fp24(0.875f)) == 0.0f,
-                  "Linear FP16 SDR EXR preserves above-1.0 headroom, sanitizes NaN/Inf and embeds Z");
-            FreeEXRImage(&img);
+            const bool img_ok =
+                ParseEXRVersionFromFile(&ver, u8.c_str()) == TINYEXR_SUCCESS &&
+                ParseEXRHeaderFromFile(&hdr, &ver, u8.c_str(), &perr) == TINYEXR_SUCCESS &&
+                LoadEXRImageFromFile(&img, &hdr, u8.c_str(), &perr) == TINYEXR_SUCCESS;
+            check(img_ok && img.images != nullptr, "Linear FP16 SDR EXR reloads cleanly");
+            if (img_ok && img.images != nullptr) {
+                const uint16_t *pb = reinterpret_cast<const uint16_t *>(img.images[0]);
+                const uint16_t *pg = reinterpret_cast<const uint16_t *>(img.images[1]);
+                const uint16_t *pr = reinterpret_cast<const uint16_t *>(img.images[2]);
+                const float *pz = reinterpret_cast<const float *>(img.images[3]);
+                check(std::fabs(half_to_float(pr[1]) - 2.5f) < 1e-2f &&
+                      std::fabs(half_to_float(pg[1]) - 4.25f) < 2e-2f &&
+                      std::fabs(half_to_float(pb[1]) - 1.75f) < 1e-2f &&
+                      half_to_float(pr[2]) == 0.0f &&
+                      half_to_float(pg[2]) == 0.0f &&
+                      std::fabs(half_to_float(pb[2]) - 0.25f) < 1e-3f &&
+                      std::fabs(pz[2] - round_depth_fp24(0.875f)) == 0.0f,
+                      "Linear FP16 SDR EXR preserves above-1.0 headroom, sanitizes NaN/Inf and embeds Z");
+                FreeEXRImage(&img);
+            }
             FreeEXRHeader(&hdr);
         }
+    }
+
+    {
+        EXRHeader invalid_hdr{};
+        InitEXRHeader(&invalid_hdr);
+        invalid_hdr.compression_type = -1;
+        EXRImage invalid_img{};
+        InitEXRImage(&invalid_img);
+        unsigned char *mem = nullptr;
+        const char *perr = nullptr;
+        const size_t n = SaveEXRImageToMemory(&invalid_img, &invalid_hdr, &mem, &perr);
+        check(n == 0 && mem == nullptr && perr != nullptr,
+              "SaveEXRImageToMemory returns 0 with error message and null output on invalid header");
+        std::free(mem);
+        FreeEXRErrorMessage(perr);
+        FreeEXRHeader(&invalid_hdr);
     }
 
     std::filesystem::remove_all(tmp_dir, ec);

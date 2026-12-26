@@ -32,6 +32,7 @@ namespace {
 constexpr size_t kMaxStagingSlots = 2;
 constexpr size_t kMaxQueuedJobs = 4;
 constexpr size_t kMaxQueuedRawBytes = 512ull * 1024ull * 1024ull;
+constexpr size_t kMaxSingleCaptureRawBytes = 2ull * 1024ull * 1024ull * 1024ull;
 constexpr uint64_t kOversizedStagingBytes = 64ull * 1024ull * 1024ull;
 constexpr uint64_t kStagingIdleFrames = 600;
 constexpr uint64_t kReadbackDelayFrames = 4;
@@ -97,6 +98,7 @@ std::mutex g_worker_mutex;
 std::condition_variable g_worker_cv;
 std::deque<PendingJob> g_job_queue;
 size_t g_queued_raw_bytes = 0;
+size_t g_active_raw_bytes = 0;
 HANDLE g_worker_handle = nullptr;
 DWORD g_worker_tid = 0;
 bool g_worker_stop = false;
@@ -272,8 +274,21 @@ void worker_loop() {
             g_job_queue.pop_front();
             const size_t raw_sz = job.raw.pixels.size() + job.raw.depth_z.size() * sizeof(float);
             g_queued_raw_bytes = (g_queued_raw_bytes >= raw_sz) ? (g_queued_raw_bytes - raw_sz) : 0u;
+            g_active_raw_bytes += raw_sz;
             g_queue_depth.store(static_cast<uint32_t>(g_job_queue.size()), std::memory_order_relaxed);
         }
+
+        const size_t active_job_bytes = job.raw.pixels.size() + job.raw.depth_z.size() * sizeof(float);
+        struct ActiveBytesGuard {
+            PendingJob &job;
+            size_t bytes;
+            ~ActiveBytesGuard() {
+                std::vector<uint8_t>().swap(job.raw.pixels);
+                std::vector<float>().swap(job.raw.depth_z);
+                std::lock_guard<std::mutex> lock(g_worker_mutex);
+                g_active_raw_bytes = (g_active_raw_bytes >= bytes) ? (g_active_raw_bytes - bytes) : 0u;
+            }
+        } active_guard{job, active_job_bytes};
 
         EncodeStats stats;
         std::string err;
@@ -407,10 +422,14 @@ bool ensure_worker_started_locked() {
 }
 
 bool queue_has_capacity_locked(size_t incoming_bytes) {
-    if (g_job_queue.size() >= kMaxQueuedJobs) {
+    if (g_job_queue.size() >= kMaxQueuedJobs || incoming_bytes > kMaxSingleCaptureRawBytes) {
         return false;
     }
-    if (!g_job_queue.empty() && g_queued_raw_bytes + incoming_bytes > kMaxQueuedRawBytes) {
+    const size_t in_flight_bytes = g_active_raw_bytes + g_queued_raw_bytes;
+    // Allow one capture through when completely idle (including > 512 MiB hotsamples),
+    // but bound combined active + queued memory whenever another job is still encoding.
+    if (in_flight_bytes > 0u &&
+        (incoming_bytes > kMaxQueuedRawBytes || in_flight_bytes > kMaxQueuedRawBytes - incoming_bytes)) {
         return false;
     }
     return true;
@@ -677,8 +696,17 @@ void harvest_slot_locked(reshade::api::device *dev, ReadbackSlot &slot) {
             SU_WARN("failed to start capture worker thread (error=%u)", os_err);
             return;
         }
+        try {
+            g_job_queue.push_back(PendingJob{std::move(raw), slot.opts, slot.used_msaa_resolve, slot.used_fence, depth_status});
+        } catch (const std::bad_alloc &) {
+            set_status("Capture failed: not enough memory to queue frame", false, true);
+            record_capture_failure(
+                CaptureOutcome::Failed, CaptureErrorStage::HostOom, 0,
+                slot.width, slot.height, dxgi_fmt, slot.used_msaa_resolve, slot.used_fence);
+            SU_WARN("out of memory queueing capture job (%ux%u)", slot.width, slot.height);
+            return;
+        }
         g_queued_raw_bytes += raw_sz;
-        g_job_queue.push_back(PendingJob{std::move(raw), slot.opts, slot.used_msaa_resolve, slot.used_fence, depth_status});
         g_queue_depth.store(static_cast<uint32_t>(g_job_queue.size()), std::memory_order_relaxed);
     }
     g_worker_cv.notify_one();
@@ -835,10 +863,11 @@ bool consume_capture_if_requested(
         g_slot_queue = nullptr;
     }
 
+    reshade::api::command_list *const imm_cmd = queue->get_immediate_command_list();
     if (cmd == nullptr) {
-        cmd = queue->get_immediate_command_list();
+        cmd = imm_cmd;
     }
-    if (cmd == nullptr) {
+    if (cmd == nullptr || imm_cmd == nullptr || cmd != imm_cmd) {
         set_status("Capture failed: game display not ready", false, true);
         record_capture_failure(CaptureOutcome::Failed, CaptureErrorStage::SwapchainNotReady);
         return false;

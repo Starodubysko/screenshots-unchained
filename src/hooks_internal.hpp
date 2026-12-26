@@ -17,7 +17,6 @@
 #include <MinHook.h>
 
 #include <atomic>
-#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -31,18 +30,6 @@ inline constexpr float kD65White[2]    = {0.3127f, 0.3290f};
 inline constexpr size_t kMaxVtableSlots = 8u;
 
 extern std::mutex g_hook_mutex;
-extern std::atomic<uint32_t> g_detour_depth;
-
-struct DetourGuard {
-    DetourGuard() noexcept {
-        g_detour_depth.fetch_add(1u, std::memory_order_acq_rel);
-    }
-    ~DetourGuard() noexcept {
-        g_detour_depth.fetch_sub(1u, std::memory_order_release);
-    }
-    DetourGuard(const DetourGuard &) = delete;
-    DetourGuard &operator=(const DetourGuard &) = delete;
-};
 
 void record_mh_error(MH_STATUS st);
 bool is_hooks_removing() noexcept;
@@ -83,7 +70,10 @@ bool install_hook_atomic_locked(
     if (en != MH_OK) {
         record_mh_error(en);
         real_slot.store(nullptr, std::memory_order_release);
-        MH_RemoveHook(target);
+        const MH_STATUS rm = MH_RemoveHook(target);
+        if (rm != MH_OK) {
+            record_mh_error(rm);
+        }
         return false;
     }
     register_hook_target_locked(target);
@@ -107,19 +97,16 @@ void refresh_adapter_topology_from_factory(IDXGIFactory1 *factory);
 void install_dxgi_output_hook(bool allow_load_library);
 void install_display_config_hook(bool allow_load_library);
 void clear_dxgi_hook_flags_locked();
-void reset_dxgi_hook_state_locked();
 void fill_dxgi_telemetry(HookTelemetry &out);
 HRESULT call_real_get_desc1(IDXGIOutput6 *out6, DXGI_OUTPUT_DESC1 *desc);
 
 void install_nvapi_hook(bool allow_load_library);
 void clear_nvapi_hook_flags_locked();
-void reset_nvapi_hook_state_locked();
 void reset_nvapi_hdr_mode_on_destroy();
 void fill_nvapi_telemetry(HookTelemetry &out);
 void get_nvapi_hdr_state(int &out_mode, bool &out_explicit_off) noexcept;
 
 void clear_swapchain_hook_flags_locked();
-void reset_swapchain_hook_state_locked();
 void release_swapchain_runtime_state();
 void probe_initial_display_metrics(bool allow_load_library);
 void fill_swapchain_telemetry(HookTelemetry &out);

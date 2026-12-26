@@ -31,6 +31,7 @@
 #include <mutex>
 #include <new>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace su {
@@ -136,8 +137,12 @@ struct BelowNormalJxlPool {
             if (rc != JXL_PARALLEL_RET_SUCCESS) {
                 return rc;
             }
-            for (uint32_t i = start_range; i < end_range; ++i) {
-                func(jpegxl_opaque, i, 0u);
+            try {
+                for (uint32_t i = start_range; i < end_range; ++i) {
+                    func(jpegxl_opaque, i, 0u);
+                }
+            } catch (...) {
+                return JXL_PARALLEL_RET_RUNNER_ERROR;
             }
             return JXL_PARALLEL_RET_SUCCESS;
         }
@@ -154,29 +159,41 @@ struct BelowNormalJxlPool {
             pool->cur_func_ = func;
             pool->cur_end_ = end_range;
             pool->cur_next_.store(start_range, std::memory_order_release);
+            pool->worker_failed_.store(false, std::memory_order_release);
             pool->workers_remaining_ = pool->workers_.size();
             ++pool->generation_;
         }
         pool->cv_.notify_all();
 
-        // Wait for all workers before unwinding so JxlEncoder outlives every active callback.
-        struct DoneWaitGuard {
-            BelowNormalJxlPool *owner;
-            ~DoneWaitGuard() {
-                std::unique_lock<std::mutex> lock(owner->mutex_);
-                owner->done_cv_.wait(lock, [this] { return owner->workers_remaining_ == 0u; });
-            }
-        } wait_guard{pool};
+        {
+            // Wait for all workers before unwinding or checking worker_failed_ so JxlEncoder outlives every callback.
+            struct DoneWaitGuard {
+                BelowNormalJxlPool *owner;
+                ~DoneWaitGuard() {
+                    std::unique_lock<std::mutex> lock(owner->mutex_);
+                    owner->done_cv_.wait(lock, [this] { return owner->workers_remaining_ == 0u; });
+                }
+            } wait_guard{pool};
 
-        for (;;) {
-            const uint32_t idx = pool->cur_next_.fetch_add(1u, std::memory_order_relaxed);
-            if (idx >= end_range) {
-                break;
+            try {
+                for (;;) {
+                    if (pool->worker_failed_.load(std::memory_order_relaxed)) {
+                        break;
+                    }
+                    const uint32_t idx = pool->cur_next_.fetch_add(1u, std::memory_order_relaxed);
+                    if (idx >= end_range) {
+                        break;
+                    }
+                    func(jpegxl_opaque, idx, 0u);
+                }
+            } catch (...) {
+                pool->worker_failed_.store(true, std::memory_order_release);
             }
-            func(jpegxl_opaque, idx, 0u);
         }
 
-        return JXL_PARALLEL_RET_SUCCESS;
+        return pool->worker_failed_.load(std::memory_order_acquire)
+            ? JXL_PARALLEL_RET_RUNNER_ERROR
+            : JXL_PARALLEL_RET_SUCCESS;
     }
 
 private:
@@ -219,6 +236,9 @@ private:
             if (fn != nullptr) {
                 try {
                     for (;;) {
+                        if (worker_failed_.load(std::memory_order_relaxed)) {
+                            break;
+                        }
                         const uint32_t idx = cur_next_.fetch_add(1u, std::memory_order_relaxed);
                         if (idx >= end) {
                             break;
@@ -226,6 +246,7 @@ private:
                         fn(opaque, idx, tid);
                     }
                 } catch (...) {
+                    worker_failed_.store(true, std::memory_order_release);
                 }
             }
 
@@ -249,6 +270,7 @@ private:
     JxlParallelRunFunction cur_func_ = nullptr;
     uint32_t cur_end_ = 0;
     std::atomic<uint32_t> cur_next_{0};
+    std::atomic<bool> worker_failed_{false};
 };
 
 std::filesystem::path companion_sdr_path(const std::filesystem::path &hdr_path, SdrCopyFormat fmt) {
@@ -279,6 +301,7 @@ std::filesystem::path companion_depth_path(const std::filesystem::path &primary_
 struct EncodeIoDetail {
     EncodeErrorStage stage = EncodeErrorStage::None;
     uint32_t os_error = 0;
+    uint32_t start_suffix = 0;
     std::filesystem::path final_path;
 };
 
@@ -318,26 +341,98 @@ std::filesystem::path make_temp_path(const std::filesystem::path &target) {
     return tmp;
 }
 
+std::filesystem::path append_collision_suffix(const std::filesystem::path &path, uint32_t suffix) {
+    if (suffix == 0u || path.empty()) {
+        return path;
+    }
+    return path.parent_path() / (path.stem().wstring() + L"_" + std::to_wstring(suffix) + path.extension().wstring());
+}
+
+std::wstring normalize_reservation_key(const std::filesystem::path &path) {
+    std::wstring key = to_win32_io_path(path);
+    for (wchar_t &ch : key) {
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+    }
+    return key;
+}
+
+bool exists_as_regular_file(const std::filesystem::path &path) {
+    const DWORD attrs = GetFileAttributesW(to_win32_io_path(path).c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+std::mutex g_reserved_paths_mutex;
+std::unordered_set<std::wstring> g_reserved_paths;
+
+struct CaptureGroupReservation {
+    std::vector<std::wstring> keys;
+    uint32_t suffix = 0;
+    ~CaptureGroupReservation() {
+        if (keys.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(g_reserved_paths_mutex);
+        for (const auto &k : keys) {
+            g_reserved_paths.erase(k);
+        }
+    }
+};
+
+CaptureGroupReservation reserve_capture_group_suffix(
+    const std::filesystem::path &primary,
+    const std::filesystem::path &sdr,
+    const std::filesystem::path &depth) {
+    CaptureGroupReservation res;
+    const std::filesystem::path targets[3] = {primary, sdr, depth};
+    std::lock_guard<std::mutex> lock(g_reserved_paths_mutex);
+    for (uint32_t suffix = 0u; suffix <= 999u; ++suffix) {
+        bool occupied = false;
+        std::vector<std::wstring> cand_keys;
+        cand_keys.reserve(3);
+        for (const auto &t : targets) {
+            if (t.empty()) {
+                continue;
+            }
+            const std::filesystem::path cand = append_collision_suffix(t, suffix);
+            std::wstring key = normalize_reservation_key(cand);
+            if (g_reserved_paths.count(key) != 0 || exists_as_regular_file(cand)) {
+                occupied = true;
+                break;
+            }
+            cand_keys.push_back(std::move(key));
+        }
+        if (!occupied) {
+            res.suffix = suffix;
+            for (auto &k : cand_keys) {
+                g_reserved_paths.insert(k);
+                res.keys.push_back(std::move(k));
+            }
+            return res;
+        }
+    }
+    return res;
+}
+
 bool atomic_rename(
     const std::filesystem::path &tmp,
     const std::filesystem::path &dst,
     EncodeIoDetail &io,
     std::string &error) {
     const std::wstring tmp_w = to_win32_io_path(tmp);
-    const std::wstring dst_w = to_win32_io_path(dst);
-    if (MoveFileExW(tmp_w.c_str(), dst_w.c_str(), 0) != 0) {
-        io.final_path = dst;
+    const std::filesystem::path initial_dst = append_collision_suffix(dst, io.start_suffix);
+    const std::wstring initial_w = to_win32_io_path(initial_dst);
+    if (MoveFileExW(tmp_w.c_str(), initial_w.c_str(), 0) != 0) {
+        io.final_path = initial_dst;
         return true;
     }
     DWORD err = GetLastError();
     if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) {
-        const DWORD dst_attrs = GetFileAttributesW(dst_w.c_str());
+        const DWORD dst_attrs = GetFileAttributesW(initial_w.c_str());
         if (dst_attrs != INVALID_FILE_ATTRIBUTES && (dst_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            const std::filesystem::path parent = dst.parent_path();
-            const std::wstring stem = dst.stem().wstring();
-            const std::wstring ext = dst.extension().wstring();
-            for (uint32_t suffix = 1u; suffix <= 999u; ++suffix) {
-                std::filesystem::path candidate = parent / (stem + L"_" + std::to_wstring(suffix) + ext);
+            for (uint32_t suffix = io.start_suffix + 1u; suffix <= 999u; ++suffix) {
+                std::filesystem::path candidate = append_collision_suffix(dst, suffix);
                 const std::wstring cand_w = to_win32_io_path(candidate);
                 if (MoveFileExW(tmp_w.c_str(), cand_w.c_str(), 0) != 0) {
                     io.final_path = std::move(candidate);
@@ -1313,7 +1408,9 @@ bool encode_exr_fp16_impl(
 
     if (exr_size == 0 || exr_mem == nullptr || terr != nullptr ||
         static_cast<std::ptrdiff_t>(exr_size) < 0) {
-        io.stage = EncodeErrorStage::CodecEncode;
+        io.stage = (terr != nullptr && std::strstr(terr, "Out of memory") != nullptr)
+            ? EncodeErrorStage::OutOfMemory
+            : EncodeErrorStage::CodecEncode;
         error = terr ? terr : "EXR serialization failed";
         FreeEXRErrorMessage(terr);
         return false;
@@ -1559,13 +1656,23 @@ bool encode_and_write_capture(
     const uint32_t companion_threads = 4u;
     const uint32_t depth_threads = 2u;
 
-    std::filesystem::path sdr_path;
+    const std::filesystem::path sdr_base_path = want_sdr_copy
+        ? companion_sdr_path(opts.output_path, opts.sdr_copy_format)
+        : std::filesystem::path{};
+    const std::filesystem::path depth_base_path = want_depth_copy
+        ? companion_depth_path(opts.output_path)
+        : std::filesystem::path{};
+    // Reserve one shared collision suffix across all outputs so companion files always stay paired.
+    const CaptureGroupReservation group_res = reserve_capture_group_suffix(
+        opts.output_path, sdr_base_path, depth_base_path);
+
+    std::filesystem::path sdr_path = sdr_base_path;
     EncodeIoDetail sdr_io;
+    sdr_io.start_suffix = group_res.suffix;
     uint64_t sdr_bytes = 0;
     std::string sdr_err;
     std::jthread sdr_thread;
     if (want_sdr_copy) {
-        sdr_path = companion_sdr_path(opts.output_path, opts.sdr_copy_format);
         sdr_thread = std::jthread([&] {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             bool sdr_ok = false;
@@ -1610,13 +1717,13 @@ bool encode_and_write_capture(
         });
     }
 
-    std::filesystem::path depth_path;
+    std::filesystem::path depth_path = depth_base_path;
     EncodeIoDetail depth_io;
+    depth_io.start_suffix = group_res.suffix;
     uint64_t depth_bytes = 0;
     std::string depth_err;
     std::jthread depth_thread;
     if (want_depth_copy) {
-        depth_path = companion_depth_path(opts.output_path);
         depth_thread = std::jthread([&] {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             bool depth_ok = false;
@@ -1646,6 +1753,7 @@ bool encode_and_write_capture(
     }
 
     EncodeIoDetail primary_io;
+    primary_io.start_suffix = group_res.suffix;
     bool ok = false;
     try {
         switch (opts.export_format) {

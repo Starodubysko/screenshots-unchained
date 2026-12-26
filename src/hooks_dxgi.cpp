@@ -17,7 +17,6 @@ std::atomic<PFN_GetDesc1> real_GetDesc1{nullptr};
 thread_local bool t_bypass_getdesc1_spoof = false;
 
 HRESULT STDMETHODCALLTYPE hook_GetDesc1(IDXGIOutput6 *self, DXGI_OUTPUT_DESC1 *desc) {
-    DetourGuard guard;
     const PFN_GetDesc1 orig = real_GetDesc1.load(std::memory_order_acquire);
     if (t_bypass_getdesc1_spoof) {
         return orig ? orig(self, desc) : E_FAIL;
@@ -86,7 +85,6 @@ std::atomic<PFN_DisplayConfigGetDeviceInfo> real_DisplayConfigGetDeviceInfo{null
 std::atomic<PFN_DisplayConfigSetDeviceInfo> real_DisplayConfigSetDeviceInfo{nullptr};
 
 LONG WINAPI hook_DisplayConfigGetDeviceInfo(DcHeader *packet) {
-    DetourGuard guard;
     const PFN_DisplayConfigGetDeviceInfo orig = real_DisplayConfigGetDeviceInfo.load(std::memory_order_acquire);
     const LONG result = orig ? orig(packet) : ERROR_NOT_SUPPORTED;
     if (packet == nullptr || result != ERROR_SUCCESS || !get_hot_settings().spoof_dxgi) {
@@ -131,7 +129,6 @@ LONG WINAPI hook_DisplayConfigGetDeviceInfo(DcHeader *packet) {
 }
 
 LONG WINAPI hook_DisplayConfigSetDeviceInfo(DcHeader *packet) {
-    DetourGuard guard;
     if (packet != nullptr && !is_native_hdr_display() && get_hot_settings().spoof_dxgi) {
         if (packet->type == kDcSetAdvancedColorState || packet->type == kDcSetHdrState) {
             g_dc_set_blocked.fetch_add(1u, std::memory_order_relaxed);
@@ -286,12 +283,6 @@ void clear_dxgi_hook_flags_locked() {
     g_dxgi_output_hooked.store(false, std::memory_order_release);
     g_display_config_hooked.store(false, std::memory_order_release);
     g_dc_set_hooked.store(false, std::memory_order_release);
-}
-
-void reset_dxgi_hook_state_locked() {
-    real_GetDesc1.store(nullptr, std::memory_order_release);
-    real_DisplayConfigGetDeviceInfo.store(nullptr, std::memory_order_release);
-    real_DisplayConfigSetDeviceInfo.store(nullptr, std::memory_order_release);
 }
 
 void fill_dxgi_telemetry(HookTelemetry &out) {

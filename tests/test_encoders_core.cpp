@@ -16,7 +16,7 @@ namespace su::test {
 using namespace su::color;
 
 void run_encoders_core_tests() {
-    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / L"su_unit_tests_core";
+    const std::filesystem::path tmp_dir = make_unique_test_dir(L"su_unit_tests_core");
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
     std::filesystem::create_directories(tmp_dir, ec);

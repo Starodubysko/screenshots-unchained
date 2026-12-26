@@ -9530,6 +9530,10 @@ static size_t SaveEXRNPartImageToMemory(const EXRImage* exr_images,
     return TINYEXR_ERROR_INVALID_DATA;
   }
   (*memory_out) = static_cast<unsigned char*>(malloc(size_t(total_size)));
+  if ((*memory_out) == NULL) {
+    tinyexr::SetErrorMessage("Out of memory allocating EXR output buffer", err);
+    return 0;
+  }
 
   // Writing header
   memcpy((*memory_out), &memory[0], memory.size());
@@ -9547,6 +9551,8 @@ static size_t SaveEXRNPartImageToMemory(const EXRImage* exr_images,
           size_t num_bytes = sizeof(tinyexr_uint64) * offset_data[i].offsets[level_index][j].size();
           sum += num_bytes;
           if (sum > total_size) {
+            free(*memory_out);
+            *memory_out = NULL;
             tinyexr::SetErrorMessage("Invalid offset bytes in Tiled Part image.", err);
             return TINYEXR_ERROR_INVALID_DATA;
           }
@@ -9562,6 +9568,8 @@ static size_t SaveEXRNPartImageToMemory(const EXRImage* exr_images,
       size_t num_bytes = sizeof(tinyexr::tinyexr_uint64) * static_cast<size_t>(chunk_count[i]);
       sum += num_bytes;
       if (sum > total_size) {
+        free(*memory_out);
+        *memory_out = NULL;
         tinyexr::SetErrorMessage("Invalid offset bytes in Part image.", err);
         return TINYEXR_ERROR_INVALID_DATA;
       }
@@ -9577,6 +9585,8 @@ static size_t SaveEXRNPartImageToMemory(const EXRImage* exr_images,
       if (num_parts > 1) {
         sum += 4;
         if (sum > total_size) {
+          free(*memory_out);
+          *memory_out = NULL;
           tinyexr::SetErrorMessage("Buffer overrun in reading Part image chunk data.", err);
           return TINYEXR_ERROR_INVALID_DATA;
         }
@@ -9587,6 +9597,8 @@ static size_t SaveEXRNPartImageToMemory(const EXRImage* exr_images,
       }
       sum += data_lists[i][j].size();
       if (sum > total_size) {
+        free(*memory_out);
+        *memory_out = NULL;
         tinyexr::SetErrorMessage("Buffer overrun in reading Part image chunk data.", err);
         return TINYEXR_ERROR_INVALID_DATA;
       }
@@ -9596,6 +9608,8 @@ static size_t SaveEXRNPartImageToMemory(const EXRImage* exr_images,
   }
 
   if (sum != total_size) {
+    free(*memory_out);
+    *memory_out = NULL;
     tinyexr::SetErrorMessage("Corrupted Part image chunk data.", err);
     return TINYEXR_ERROR_INVALID_DATA;
   }

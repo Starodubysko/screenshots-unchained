@@ -41,8 +41,9 @@ enum class UiContext : size_t {
 };
 
 struct UiInstanceState {
-    char dir_buf[1024] = {};
+    std::string dir_buf;
     std::string dir_synced;
+    bool dir_dirty = false;
     bool dir_was_active = false;
     std::string open_dir_error;
     std::string early_load_error;
@@ -51,6 +52,15 @@ struct UiInstanceState {
     bool has_copied_diag = false;
     std::chrono::steady_clock::time_point copied_diag_time{};
 };
+
+int input_text_string_resize_cb(ImGuiInputTextCallbackData *data) {
+    if (data->EventFlag == ImGuiInputTextFlags_CallbackResize) {
+        auto *str = static_cast<std::string *>(data->UserData);
+        str->resize(static_cast<size_t>(data->BufTextLen));
+        data->Buf = str->data();
+    }
+    return 0;
+}
 
 struct UiFrameContext {
     UiContext ctx = UiContext::Tab;
@@ -1601,29 +1611,44 @@ void draw_advanced_section(UiFrameContext &fc) {
             "ACEScg uses AP1 primaries for compositing and grading.");
     }
 
-    if (!fc.inst->dir_was_active &&
-        (fc.inst->dir_synced != s.output_dir_utf8 ||
-         std::strncmp(fc.inst->dir_buf, s.output_dir_utf8.c_str(), sizeof(fc.inst->dir_buf) - 1u) != 0)) {
-        std::snprintf(fc.inst->dir_buf, sizeof(fc.inst->dir_buf), "%s", s.output_dir_utf8.c_str());
+    if (!fc.inst->dir_was_active && !fc.inst->dir_dirty && fc.inst->dir_synced != s.output_dir_utf8) {
+        fc.inst->dir_buf = s.output_dir_utf8;
         fc.inst->dir_synced = s.output_dir_utf8;
     }
     const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
     const float open_w = ImGui::CalcTextSize("Open").x + ImGui::GetStyle().FramePadding.x * 2.0f;
     ImGui::SetNextItemWidth(std::max(80.0f * ui_scale(), fc.item_w - open_w - spacing));
-    const bool enter = ImGui::InputTextWithHint(
-        "##su_outdir", "Default: Screenshots Unchained", fc.inst->dir_buf, sizeof(fc.inst->dir_buf), ImGuiInputTextFlags_EnterReturnsTrue);
+    const bool input_edited = ImGui::InputTextWithHint(
+        "##su_outdir",
+        "Default: Screenshots Unchained",
+        fc.inst->dir_buf.data(),
+        fc.inst->dir_buf.capacity() + 1u,
+        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackResize,
+        input_text_string_resize_cb,
+        &fc.inst->dir_buf);
+    const bool enter = input_edited;
+    if (input_edited) {
+        fc.inst->dir_dirty = true;
+    }
     fc.inst->dir_was_active = ImGui::IsItemActive();
     const bool deactivated = ImGui::IsItemDeactivatedAfterEdit();
+    if (deactivated) {
+        fc.inst->dir_dirty = true;
+    }
     bool dir_hovered = ImGui::IsItemHovered();
     auto commit_dir_buf = [&]() {
+        if (!fc.inst->dir_dirty && fc.inst->dir_buf == fc.inst->dir_synced) {
+            return;
+        }
         const std::string normalized = normalize_output_dir_input(fc.inst->dir_buf);
         if (s.output_dir_utf8 != normalized) {
             s.output_dir_utf8 = normalized;
             fc.inst->open_dir_error.clear();
             fc.changed = true;
         }
-        std::snprintf(fc.inst->dir_buf, sizeof(fc.inst->dir_buf), "%s", normalized.c_str());
+        fc.inst->dir_buf = normalized;
         fc.inst->dir_synced = normalized;
+        fc.inst->dir_dirty = false;
     };
     if (enter || deactivated) {
         commit_dir_buf();

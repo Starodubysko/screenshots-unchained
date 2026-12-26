@@ -603,7 +603,7 @@ reshade::api::resource prepare_depth_copy(
         out_status = DepthCaptureStatus::UnsupportedApi;
         return {0};
     }
-    if (rt == nullptr || queue == nullptr) {
+    if (rt == nullptr || queue == nullptr || rt->get_device() != dev) {
         out_status = DepthCaptureStatus::NoDepthSrv;
         return {0};
     }

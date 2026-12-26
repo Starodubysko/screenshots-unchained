@@ -717,37 +717,31 @@ HRESULT handle_resize_target(PFN_ResizeTarget orig, IDXGISwapChain *self, const 
 
 template <size_t Slot>
 HRESULT STDMETHODCALLTYPE thunk_CheckColorSpaceSupport(IDXGISwapChain3 *self, DXGI_COLOR_SPACE_TYPE cs, UINT *support) {
-    DetourGuard guard;
     return handle_check_color_space_support(g_real_check_cs[Slot].load(std::memory_order_acquire), self, cs, support);
 }
 
 template <size_t Slot>
 HRESULT STDMETHODCALLTYPE thunk_SetColorSpace1(IDXGISwapChain3 *self, DXGI_COLOR_SPACE_TYPE cs) {
-    DetourGuard guard;
     return handle_set_color_space1(g_real_set_cs[Slot].load(std::memory_order_acquire), self, cs);
 }
 
 template <size_t Slot>
 HRESULT STDMETHODCALLTYPE thunk_SetFullscreenState(IDXGISwapChain *self, BOOL fs, IDXGIOutput *target) {
-    DetourGuard guard;
     return handle_set_fullscreen_state(g_real_set_fs[Slot].load(std::memory_order_acquire), self, fs, target);
 }
 
 template <size_t Slot>
 HRESULT STDMETHODCALLTYPE thunk_GetFullscreenState(IDXGISwapChain *self, BOOL *fs, IDXGIOutput **target) {
-    DetourGuard guard;
     return handle_get_fullscreen_state(g_real_get_fs[Slot].load(std::memory_order_acquire), self, fs, target);
 }
 
 template <size_t Slot>
 HRESULT STDMETHODCALLTYPE thunk_ResizeTarget(IDXGISwapChain *self, const DXGI_MODE_DESC *mode) {
-    DetourGuard guard;
     return handle_resize_target(g_real_resize_target[Slot].load(std::memory_order_acquire), self, mode);
 }
 
 template <size_t Slot>
 HRESULT STDMETHODCALLTYPE thunk_GetContainingOutput(IDXGISwapChain *self, IDXGIOutput **output) {
-    DetourGuard guard;
     return handle_get_containing_output(g_real_get_output[Slot].load(std::memory_order_acquire), self, output);
 }
 
@@ -806,11 +800,18 @@ void rollback_slot_group_locked(SlotPrepareRecord *recs, size_t count) {
             continue;
         }
         if (rec.enabled_now) {
-            // Keep trampoline intact once enabled because in-flight detours cannot be drained under g_hook_mutex.
-            MH_DisableHook(rec.target);
-            mark_target_disabled_locked(rec.target);
+            // Keep trampoline intact once enabled because in-flight detours may be executing outside g_hook_mutex.
+            const MH_STATUS st = MH_DisableHook(rec.target);
+            if (st == MH_OK || st == MH_ERROR_DISABLED) {
+                mark_target_disabled_locked(rec.target);
+            } else {
+                record_mh_error(st);
+            }
         } else if (rec.created) {
-            MH_RemoveHook(rec.target);
+            const MH_STATUS rm = MH_RemoveHook(rec.target);
+            if (rm != MH_OK) {
+                record_mh_error(rm);
+            }
             if (rec.clear_real_slot != nullptr) {
                 rec.clear_real_slot(rec.slot);
             }
@@ -1059,24 +1060,6 @@ void clear_swapchain_hook_flags_locked() {
     g_swapchain_cs_hooked.store(false, std::memory_order_release);
     g_swapchain_fs_hooked.store(false, std::memory_order_release);
     g_swapchain_output_hooked.store(false, std::memory_order_release);
-}
-
-void reset_swapchain_hook_state_locked() {
-    g_initial_metrics_probed.store(false, std::memory_order_release);
-    g_seen_sc_vtbls.clear();
-    g_swapchain_vtbl_count.store(0, std::memory_order_relaxed);
-    for (auto &a : g_real_check_cs) a.store(nullptr, std::memory_order_release);
-    for (auto &a : g_real_set_cs) a.store(nullptr, std::memory_order_release);
-    for (auto &a : g_real_set_fs) a.store(nullptr, std::memory_order_release);
-    for (auto &a : g_real_get_fs) a.store(nullptr, std::memory_order_release);
-    for (auto &a : g_real_resize_target) a.store(nullptr, std::memory_order_release);
-    for (auto &a : g_real_get_output) a.store(nullptr, std::memory_order_release);
-    g_next_check_cs_slot = 0;
-    g_next_set_cs_slot = 0;
-    g_next_set_fs_slot = 0;
-    g_next_get_fs_slot = 0;
-    g_next_resize_target_slot = 0;
-    g_next_get_output_slot = 0;
 }
 
 void release_swapchain_runtime_state() {

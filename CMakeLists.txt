@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(screenshots_unchained VERSION 1.1.0 LANGUAGES C CXX)
+project(screenshots_unchained VERSION 1.1.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -122,7 +122,6 @@ else()
         libjxl
         GIT_REPOSITORY https://github.com/libjxl/libjxl.git
         GIT_TAG 5a7da83447212fe4900fc29ce97430b881caa67e
-        GIT_SHALLOW TRUE
         GIT_SUBMODULES third_party/brotli third_party/highway third_party/skcms
     )
     FetchContent_MakeAvailable(libjxl)

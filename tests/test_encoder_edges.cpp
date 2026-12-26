@@ -21,8 +21,46 @@ namespace su::test {
 using namespace su::color;
 
 void run_encoder_edge_tests() {
-    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / L"su_unit_tests_edges";
+    const std::filesystem::path tmp_dir = make_unique_test_dir(L"su_unit_tests_edges");
     std::error_code ec;
+    {
+        // Partial filename collision: when only primary already exists, all outputs advance to _1 together.
+        RawCaptureData part_raw = make_test_hdr_image(16, 8);
+        part_raw.depth_z.assign(16u * 8u, 0.5f);
+        const std::filesystem::path p_hdr = tmp_dir / L"partial_hdr.png";
+        const std::filesystem::path p_sdr = tmp_dir / L"partial_sdr.png";
+        const std::filesystem::path p_depth = tmp_dir / L"partial_depth.png";
+        const std::filesystem::path p_hdr_1 = tmp_dir / L"partial_hdr_1.png";
+        const std::filesystem::path p_sdr_1 = tmp_dir / L"partial_sdr_1.png";
+        const std::filesystem::path p_depth_1 = tmp_dir / L"partial_depth_1.png";
+
+        CaptureEncodeOptions seed_opts;
+        seed_opts.export_format = ExportFormat::PngHdr16;
+        seed_opts.sdr_copy_format = SdrCopyFormat::Off;
+        seed_opts.include_depth = false;
+        seed_opts.output_path = p_hdr;
+        EncodeStats st_seed{};
+        std::string err_seed;
+        check(encode_and_write_capture(part_raw, seed_opts, nullptr, st_seed, err_seed), err_seed.c_str());
+        check(std::filesystem::exists(p_hdr) && !std::filesystem::exists(p_sdr) && !std::filesystem::exists(p_depth),
+              "Partial collision test seeded primary file only");
+
+        CaptureEncodeOptions grp_opts;
+        grp_opts.export_format = ExportFormat::PngHdr16;
+        grp_opts.sdr_copy_format = SdrCopyFormat::Png;
+        grp_opts.include_depth = true;
+        grp_opts.output_path = p_hdr;
+        EncodeStats st_grp{};
+        std::string err_grp;
+        check(encode_and_write_capture(part_raw, grp_opts, nullptr, st_grp, err_grp), err_grp.c_str());
+        check(st_grp.written_primary_path == p_hdr_1 &&
+              st_grp.written_sdr_copy_path == p_sdr_1 &&
+              st_grp.written_depth_path == p_depth_1 &&
+              !std::filesystem::exists(p_sdr) &&
+              !std::filesystem::exists(p_depth),
+              "Partial collision keeps primary, SDR and depth suffixes coordinated at _1");
+    }
+
     remove_tree_long(tmp_dir);
     std::filesystem::create_directories(tmp_dir, ec);
 
@@ -528,16 +566,18 @@ void run_encoder_edge_tests() {
                   "B10G10R10A2 EXR header parse");
             EXRImage img{};
             InitEXRImage(&img);
-            check(LoadEXRImageFromFile(&img, &hdr, exr_u8.c_str(), &perr) == TINYEXR_SUCCESS,
-                  "B10G10R10A2 EXR image load");
-            const float b0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[0])[0]);
-            const float g0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[1])[0]);
-            const float r0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[2])[0]);
-            check(std::fabs(r0 - 1.0f) < 1e-2f &&
-                  std::fabs(g0 - (18.0f / 203.0f)) < 5e-3f &&
-                  std::fabs(b0 - 2.0f) < 2e-2f,
-                  "B10G10R10A2 direct PQ->EXR Rec.2020 preserves exact R/G/B values");
-            FreeEXRImage(&img);
+            const bool img_ok = LoadEXRImageFromFile(&img, &hdr, exr_u8.c_str(), &perr) == TINYEXR_SUCCESS;
+            check(img_ok && img.images != nullptr, "B10G10R10A2 EXR image load");
+            if (img_ok && img.images != nullptr) {
+                const float b0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[0])[0]);
+                const float g0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[1])[0]);
+                const float r0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[2])[0]);
+                check(std::fabs(r0 - 1.0f) < 1e-2f &&
+                      std::fabs(g0 - (18.0f / 203.0f)) < 5e-3f &&
+                      std::fabs(b0 - 2.0f) < 2e-2f,
+                      "B10G10R10A2 direct PQ->EXR Rec.2020 preserves exact R/G/B values");
+                FreeEXRImage(&img);
+            }
             FreeEXRHeader(&hdr);
         }
 
@@ -826,9 +866,10 @@ void run_encoder_edge_tests() {
                             FreeEXRErrorMessage(perr);
                             perr = nullptr;
                         }
-                        check(img_ok && img.width == static_cast<int>(dc.w) && img.height == static_cast<int>(dc.h),
+                        check(img_ok && img.images != nullptr &&
+                              img.width == static_cast<int>(dc.w) && img.height == static_cast<int>(dc.h),
                               "1x1/odd EXR image decodes with exact dimensions");
-                        if (img_ok) {
+                        if (img_ok && img.images != nullptr) {
                             const float b0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[0])[0]);
                             const float g0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[1])[0]);
                             const float r0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[2])[0]);
@@ -1124,8 +1165,8 @@ void run_encoder_edge_tests() {
                     FreeEXRErrorMessage(perr);
                     perr = nullptr;
                 }
-                check(img_ok, "Wide-gamut Rec.2020 EXR image load");
-                if (img_ok) {
+                check(img_ok && img.images != nullptr, "Wide-gamut Rec.2020 EXR image load");
+                if (img_ok && img.images != nullptr) {
                     const float b0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[0])[0]);
                     const float g0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[1])[0]);
                     const float r0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[2])[0]);
@@ -1276,8 +1317,8 @@ void run_encoder_edge_tests() {
                     FreeEXRErrorMessage(perr);
                     perr = nullptr;
                 }
-                check(img_ok, "FP16 Hdr10Pq Rec.2020 EXR image load");
-                if (img_ok) {
+                check(img_ok && img.images != nullptr, "FP16 Hdr10Pq Rec.2020 EXR image load");
+                if (img_ok && img.images != nullptr) {
                     const float r0 = half_to_float(reinterpret_cast<const uint16_t *>(img.images[2])[0]);
                     check(std::fabs(r0 - 1.0f) < 2e-2f, "FP16 Hdr10Pq Rec.2020 EXR maps 203 nits to ~1.0 linear");
                     FreeEXRImage(&img);
@@ -1285,6 +1326,44 @@ void run_encoder_edge_tests() {
                 FreeEXRHeader(&hdr);
             }
         }
+    }
+
+    {
+        // Partial filename collision: when only primary already exists, all outputs advance to _1 together.
+        RawCaptureData part_raw = make_test_hdr_image(16, 8);
+        part_raw.depth_z.assign(16u * 8u, 0.5f);
+        const std::filesystem::path p_hdr = tmp_dir / L"partial_hdr.png";
+        const std::filesystem::path p_sdr = tmp_dir / L"partial_sdr.png";
+        const std::filesystem::path p_depth = tmp_dir / L"partial_depth.png";
+        const std::filesystem::path p_hdr_1 = tmp_dir / L"partial_hdr_1.png";
+        const std::filesystem::path p_sdr_1 = tmp_dir / L"partial_sdr_1.png";
+        const std::filesystem::path p_depth_1 = tmp_dir / L"partial_depth_1.png";
+
+        CaptureEncodeOptions seed_opts;
+        seed_opts.export_format = ExportFormat::PngHdr16;
+        seed_opts.sdr_copy_format = SdrCopyFormat::Off;
+        seed_opts.include_depth = false;
+        seed_opts.output_path = p_hdr;
+        EncodeStats st_seed{};
+        std::string err_seed;
+        check(encode_and_write_capture(part_raw, seed_opts, nullptr, st_seed, err_seed), err_seed.c_str());
+        check(std::filesystem::exists(p_hdr) && !std::filesystem::exists(p_sdr) && !std::filesystem::exists(p_depth),
+              "Partial collision test seeded primary file only");
+
+        CaptureEncodeOptions grp_opts;
+        grp_opts.export_format = ExportFormat::PngHdr16;
+        grp_opts.sdr_copy_format = SdrCopyFormat::Png;
+        grp_opts.include_depth = true;
+        grp_opts.output_path = p_hdr;
+        EncodeStats st_grp{};
+        std::string err_grp;
+        check(encode_and_write_capture(part_raw, grp_opts, nullptr, st_grp, err_grp), err_grp.c_str());
+        check(st_grp.written_primary_path == p_hdr_1 &&
+              st_grp.written_sdr_copy_path == p_sdr_1 &&
+              st_grp.written_depth_path == p_depth_1 &&
+              !std::filesystem::exists(p_sdr) &&
+              !std::filesystem::exists(p_depth),
+              "Partial collision keeps primary, SDR and depth suffixes coordinated at _1");
     }
 
     remove_tree_long(tmp_dir);

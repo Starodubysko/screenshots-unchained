@@ -82,7 +82,6 @@ NvU16 clamp_u16(float v) {
 }
 
 NvAPI_Status __cdecl hook_GetHdrCapabilities(NvU32 displayId, NvHdrCapsHead *caps) {
-    DetourGuard guard;
     const PFN_GetHdrCapabilities orig = real_GetHdrCapabilities.load(std::memory_order_acquire);
     if (is_non_nvidia_active_gpu()) {
         if (displayId == kFakeOptimusDisplayId) {
@@ -123,7 +122,6 @@ NvAPI_Status __cdecl hook_GetHdrCapabilities(NvU32 displayId, NvHdrCapsHead *cap
 }
 
 NvAPI_Status __cdecl hook_HdrColorControl(NvU32 displayId, NvHdrColorHead *data) {
-    DetourGuard guard;
     const PFN_HdrColorControl orig = real_HdrColorControl.load(std::memory_order_acquire);
     if (is_non_nvidia_active_gpu()) {
         if (displayId == kFakeOptimusDisplayId) {
@@ -191,7 +189,6 @@ NvAPI_Status __cdecl hook_HdrColorControl(NvU32 displayId, NvHdrColorHead *data)
 }
 
 NvAPI_Status __cdecl hook_GetDisplayIdByDisplayName(const char *name, NvU32 *id) {
-    DetourGuard guard;
     const PFN_GetDisplayIdByDisplayName orig = real_GetDisplayIdByDisplayName.load(std::memory_order_acquire);
     const NvAPI_Status status = orig ? orig(name, id) : -1;
     if (is_non_nvidia_active_gpu() || is_native_hdr_display() || status == kNvApiOk ||
@@ -208,7 +205,6 @@ NvAPI_Status __cdecl hook_GetDisplayIdByDisplayName(const char *name, NvU32 *id)
 }
 
 NvAPI_Status __cdecl hook_EnumNvidiaDisplayHandle(NvU32 thisEnum, void **handle) {
-    DetourGuard guard;
     const PFN_EnumNvidiaDisplayHandle orig = real_EnumNvidiaDisplayHandle.load(std::memory_order_acquire);
     const NvAPI_Status status = orig ? orig(thisEnum, handle) : -1;
     if (is_non_nvidia_active_gpu() || status == kNvApiOk || handle == nullptr || thisEnum != 0 ||
@@ -220,7 +216,6 @@ NvAPI_Status __cdecl hook_EnumNvidiaDisplayHandle(NvU32 thisEnum, void **handle)
 }
 
 NvAPI_Status __cdecl hook_GetAssociatedNvidiaDisplayName(void *dispHandle, char *displayName) {
-    DetourGuard guard;
     // Never forward the synthetic Optimus handle sentinel into nvapi64.dll.
     if (dispHandle == kFakeNvDisplayHandle) {
         if (!is_non_nvidia_active_gpu() && displayName != nullptr &&
@@ -235,7 +230,6 @@ NvAPI_Status __cdecl hook_GetAssociatedNvidiaDisplayName(void *dispHandle, char 
 }
 
 NvAPI_Status __cdecl hook_GetGdiPrimaryDisplayId(NvU32 *displayId) {
-    DetourGuard guard;
     const PFN_GetGdiPrimaryDisplayId orig = real_GetGdiPrimaryDisplayId.load(std::memory_order_acquire);
     const NvAPI_Status status = orig ? orig(displayId) : -1;
     if (is_non_nvidia_active_gpu() || status == kNvApiOk || displayId == nullptr ||
@@ -259,7 +253,6 @@ void hook_nvapi_fn(void *fn, Fn detour, std::atomic<Fn> &real_slot) {
 }
 
 void *__cdecl hook_nvapi_QueryInterface(unsigned id) {
-    DetourGuard guard;
     if (!is_non_nvidia_active_gpu() && get_hot_settings().hide_nvapi) {
         void *const ret = _ReturnAddress();
         if (is_game_directory_caller(module_from_address(ret))) {
@@ -366,16 +359,6 @@ void install_nvapi_hook(bool allow_load_library) {
 
 void clear_nvapi_hook_flags_locked() {
     g_nvapi_hooked.store(false, std::memory_order_release);
-}
-
-void reset_nvapi_hook_state_locked() {
-    real_nvapi_QueryInterface.store(nullptr, std::memory_order_release);
-    real_GetHdrCapabilities.store(nullptr, std::memory_order_release);
-    real_HdrColorControl.store(nullptr, std::memory_order_release);
-    real_GetDisplayIdByDisplayName.store(nullptr, std::memory_order_release);
-    real_EnumNvidiaDisplayHandle.store(nullptr, std::memory_order_release);
-    real_GetAssociatedNvidiaDisplayName.store(nullptr, std::memory_order_release);
-    real_GetGdiPrimaryDisplayId.store(nullptr, std::memory_order_release);
 }
 
 void reset_nvapi_hdr_mode_on_destroy() {

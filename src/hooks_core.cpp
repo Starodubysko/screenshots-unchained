@@ -14,7 +14,6 @@ namespace su {
 namespace hooks {
 
 std::mutex g_hook_mutex;
-std::atomic<uint32_t> g_detour_depth{0};
 
 namespace {
 
@@ -547,38 +546,25 @@ void remove_hooks() {
     std::vector<void *> targets;
     {
         std::lock_guard<std::mutex> lock(hooks::g_hook_mutex);
-        // Block concurrent hook installation while draining active detours.
         hooks::g_hooks_removing.store(true, std::memory_order_release);
         targets.assign(hooks::g_hooked_targets.begin(), hooks::g_hooked_targets.end());
-        for (void *t : targets) {
-            MH_DisableHook(t);
-            hooks::g_disabled_targets.insert(t);
-        }
     }
 
-    // Wait briefly for threads already inside C++ detours to exit before freeing trampolines.
-    for (int i = 0; i < 200 && hooks::g_detour_depth.load(std::memory_order_acquire) > 0u; ++i) {
-        Sleep(i < 50 ? 0u : 1u);
-    }
-
-    const bool drained = (hooks::g_detour_depth.load(std::memory_order_acquire) == 0u);
-    if (!drained) {
-        // Pin module and keep trampolines intact so blocked in-flight detours return safely.
+    if (!targets.empty()) {
+        // Keep the module, trampolines and real_* pointers alive for process lifetime so threads
+        // paused between entering a detour and reading its trampoline always return safely.
         pin_self_module();
     }
 
     {
         std::lock_guard<std::mutex> lock(hooks::g_hook_mutex);
-        if (drained) {
-            for (void *t : targets) {
-                MH_RemoveHook(t);
+        for (void *t : targets) {
+            const MH_STATUS st = MH_DisableHook(t);
+            if (st == MH_OK || st == MH_ERROR_DISABLED) {
+                hooks::g_disabled_targets.insert(t);
+            } else {
+                hooks::record_mh_error(st);
             }
-            hooks::g_hooked_targets.clear();
-            hooks::g_disabled_targets.clear();
-            hooks::g_hooked_target_count.store(0, std::memory_order_release);
-            hooks::reset_dxgi_hook_state_locked();
-            hooks::reset_nvapi_hook_state_locked();
-            hooks::reset_swapchain_hook_state_locked();
         }
         hooks::clear_dxgi_hook_flags_locked();
         hooks::clear_nvapi_hook_flags_locked();

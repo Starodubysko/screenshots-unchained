@@ -10,6 +10,7 @@
 #include "swapchain_upgrade.hpp"
 #include "config.hpp"
 
+#include <deque>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -53,8 +54,10 @@ struct SwapchainRecord {
     std::vector<uint64_t> buffers;
 };
 
+constexpr size_t kMaxPendingPerHwnd = 4u;
+
 std::shared_mutex g_mutex;
-std::unordered_map<void *, PendingUpgrade> g_pending;
+std::unordered_map<void *, std::deque<PendingUpgrade>> g_pending;
 std::unordered_map<uint64_t, BufferRecord> g_buffers;
 std::unordered_map<reshade::api::swapchain *, SwapchainRecord> g_swapchains;
 std::unordered_set<void *> g_flip_upgraded_native;
@@ -116,12 +119,24 @@ void erase_swapchain_locked(reshade::api::swapchain *sc) {
 
 void prune_dead_pending_locked() {
     for (auto it = g_pending.begin(); it != g_pending.end(); ) {
-        if (!IsWindow(static_cast<HWND>(it->first))) {
+        if (it->second.empty() || !IsWindow(static_cast<HWND>(it->first))) {
             it = g_pending.erase(it);
         } else {
             ++it;
         }
     }
+}
+
+void push_pending_locked(void *hwnd, const PendingUpgrade &entry) {
+    if (hwnd == nullptr) {
+        return;
+    }
+    prune_dead_pending_locked();
+    auto &q = g_pending[hwnd];
+    if (q.size() >= kMaxPendingPerHwnd) {
+        q.pop_front();
+    }
+    q.push_back(entry);
 }
 
 const SwapchainRecord *find_upgraded_by_hwnd_locked(void *hwnd) {
@@ -158,15 +173,14 @@ bool on_upgrade_create_swapchain(reshade::api::device_api api, reshade::api::swa
             return;
         }
         std::unique_lock<std::shared_mutex> lock(g_mutex);
-        prune_dead_pending_locked();
-        g_pending[hwnd] = PendingUpgrade{
+        push_pending_locked(hwnd, PendingUpgrade{
             reshade::api::format::unknown,
             desc.back_buffer.texture.format,
             false,
             false,
             false,
             reason
-        };
+        });
     };
 
     if (api != reshade::api::device_api::d3d10 &&
@@ -238,6 +252,10 @@ bool on_upgrade_create_swapchain(reshade::api::device_api api, reshade::api::swa
         return false;
     }
 
+    if (hwnd == nullptr) {
+        return false;
+    }
+
     ensure_settings_loaded(nullptr);
     const HotSettings s = get_hot_settings();
     bool modified = false;
@@ -293,10 +311,11 @@ bool on_upgrade_create_swapchain(reshade::api::device_api api, reshade::api::swa
         break;
     }
 
-    if (hwnd != nullptr) {
+    {
         std::unique_lock<std::shared_mutex> lock(g_mutex);
-        prune_dead_pending_locked();
-        g_pending[hwnd] = PendingUpgrade{target, orig_fmt, was_srgb, flip_upgraded, explicit_8bit, SwapchainSkipReason::None};
+        push_pending_locked(
+            hwnd,
+            PendingUpgrade{target, orig_fmt, was_srgb, flip_upgraded, explicit_8bit, SwapchainSkipReason::None});
     }
     return true;
 }
@@ -314,10 +333,13 @@ bool on_upgrade_init_swapchain(reshade::api::swapchain *sc, bool resize) {
     if (hwnd != nullptr) {
         std::unique_lock<std::shared_mutex> lock(g_mutex);
         auto it = g_pending.find(hwnd);
-        if (it != g_pending.end()) {
-            pending = it->second;
+        if (it != g_pending.end() && !it->second.empty()) {
+            pending = it->second.front();
+            it->second.pop_front();
             had_pending = true;
-            g_pending.erase(it);
+            if (it->second.empty()) {
+                g_pending.erase(it);
+            }
         }
     }
 

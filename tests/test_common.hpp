@@ -40,6 +40,7 @@ bool decode_png_gray_for_test(
     std::vector<uint8_t> &out_pixels);
 
 bool has_valid_jxl_signature(const std::vector<uint8_t> &b);
+std::filesystem::path make_unique_test_dir(const wchar_t *suite_name);
 std::filesystem::path long_io_path(const std::filesystem::path &path, bool force_prefix = false);
 bool path_exists_long(const std::filesystem::path &path);
 void remove_tree_long(const std::filesystem::path &dir);

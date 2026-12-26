@@ -12,6 +12,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -179,6 +180,28 @@ bool has_valid_jxl_signature(const std::vector<uint8_t> &b) {
         0x00, 0x00, 0x00, 0x0C, 'J', 'X', 'L', ' ', 0x0D, 0x0A, 0x87, 0x0A};
     return (b.size() > 16 && b[0] == 0xFF && b[1] == 0x0A) ||
            (b.size() > 24 && std::memcmp(b.data(), kContainerSig, 12) == 0);
+}
+
+std::filesystem::path make_unique_test_dir(const wchar_t *suite_name) {
+    static std::atomic<uint64_t> seq{0};
+    const uint64_t id = seq.fetch_add(1u, std::memory_order_relaxed);
+    const std::filesystem::path base = std::filesystem::temp_directory_path();
+    const DWORD pid = GetCurrentProcessId();
+    for (uint64_t attempt = 0; attempt < 1000u; ++attempt) {
+        const std::wstring name =
+            std::wstring(suite_name) + L"_" +
+            std::to_wstring(pid) + L"_" +
+            std::to_wstring(id) + L"_" +
+            std::to_wstring(attempt);
+        const std::filesystem::path cand = base / name;
+        if (CreateDirectoryW(long_io_path(cand, true).c_str(), nullptr) != 0) {
+            return cand;
+        }
+        if (GetLastError() != ERROR_ALREADY_EXISTS) {
+            return cand;
+        }
+    }
+    return base / (std::wstring(suite_name) + L"_" + std::to_wstring(pid) + L"_" + std::to_wstring(id));
 }
 
 std::filesystem::path long_io_path(const std::filesystem::path &path, bool force_prefix) {

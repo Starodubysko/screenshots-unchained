@@ -353,14 +353,28 @@ bool is_swapchain_back_buffer(reshade::api::swapchain *sc, reshade::api::resourc
 }
 
 reshade::api::effect_runtime *runtime_of_locked(reshade::api::swapchain *sc) {
-    if (sc == nullptr || sc->get_back_buffer_count() == 0) {
+    if (sc == nullptr || sc->get_device() == nullptr) {
         return nullptr;
     }
-    const uint64_t cur = sc->get_current_back_buffer().handle;
-    for (auto *r : g_runtimes) {
-        const uint32_t rc = r->get_back_buffer_count();
-        for (uint32_t i = 0; i < rc; ++i) {
-            if (r->get_back_buffer(i).handle == cur) {
+    reshade::api::device *const sc_dev = sc->get_device();
+    if (sc->get_back_buffer_count() > 0) {
+        const uint64_t cur = sc->get_current_back_buffer().handle;
+        for (auto *r : g_runtimes) {
+            if (r->get_device() != sc_dev) {
+                continue;
+            }
+            const uint32_t rc = r->get_back_buffer_count();
+            for (uint32_t i = 0; i < rc; ++i) {
+                if (r->get_back_buffer(i).handle == cur) {
+                    return r;
+                }
+            }
+        }
+    }
+    void *const sc_hwnd = sc->get_hwnd();
+    if (sc_hwnd != nullptr) {
+        for (auto *r : g_runtimes) {
+            if (r->get_device() == sc_dev && r->get_hwnd() == sc_hwnd) {
                 return r;
             }
         }
@@ -369,21 +383,32 @@ reshade::api::effect_runtime *runtime_of_locked(reshade::api::swapchain *sc) {
 }
 
 bool follow_swapchain_locked(reshade::api::swapchain *sc) {
-    if (g_runtime == nullptr || sc == g_runtime_sc) {
+    if (g_runtime == nullptr) {
         return true;
+    }
+    if (sc == g_runtime_sc) {
+        if (g_runtime->get_device() == sc->get_device()) {
+            return true;
+        }
+        g_runtime_sc = nullptr;
     }
     auto *owner = runtime_of_locked(sc);
     if (owner == g_runtime) {
         g_runtime_sc = sc;
         return true;
     }
-    if (owner == nullptr && g_runtime_sc == nullptr) {
+    if (owner == nullptr) {
+        return false;
+    }
+    if (g_runtime_sc == nullptr) {
+        release_gpu_locked(g_gpu.queue);
+        g_runtime = owner;
+        g_runtime_sc = sc;
         return true;
     }
     const bool new_is_hdr = (classify_swapchain_color(sc) != SourceColorKind::Srgb);
-    const bool cur_is_hdr = (g_runtime_sc != nullptr) &&
-                            (classify_swapchain_color(g_runtime_sc) != SourceColorKind::Srgb);
-    if (owner == nullptr || !new_is_hdr || cur_is_hdr) {
+    const bool cur_is_hdr = (classify_swapchain_color(g_runtime_sc) != SourceColorKind::Srgb);
+    if (!new_is_hdr || cur_is_hdr) {
         return false;
     }
     release_gpu_locked(g_gpu.queue);
@@ -718,20 +743,23 @@ void on_viewfinder_init_runtime(reshade::api::effect_runtime *runtime) {
     if (runtime == nullptr) {
         return;
     }
+    bool became_primary = false;
     {
         std::lock_guard<std::mutex> lock(g_vf_mutex);
         if (std::find(g_runtimes.begin(), g_runtimes.end(), runtime) == g_runtimes.end()) {
             g_runtimes.push_back(runtime);
         }
-        if (g_runtime != nullptr && g_runtime_sc != nullptr &&
-            classify_swapchain_color(g_runtime_sc) != SourceColorKind::Srgb) {
+        if (g_runtime != nullptr) {
             return;
         }
         g_runtime = runtime;
         g_runtime_sc = nullptr;
+        became_primary = true;
     }
-    invalidate_reshade_hotkey_cache();
-    load_settings(runtime);
+    if (became_primary) {
+        invalidate_reshade_hotkey_cache();
+        load_settings(runtime);
+    }
 }
 
 void on_viewfinder_destroy_runtime(reshade::api::effect_runtime *runtime) {
@@ -877,7 +905,8 @@ void on_viewfinder_present(reshade::api::command_queue *queue, reshade::api::swa
         if (!will_run_effects) {
             poll_hotkey_once_this_frame_locked(g_runtime);
             DepthCaptureStatus depth_status = DepthCaptureStatus::Off;
-            const reshade::api::resource depth_res = prepare_depth_copy(g_runtime, queue, nullptr, sc, d.back_buffer, false, false, depth_status);
+            reshade::api::effect_runtime *depth_rt = is_primary_sc ? g_runtime : nullptr;
+            const reshade::api::resource depth_res = prepare_depth_copy(depth_rt, queue, nullptr, sc, d.back_buffer, false, false, depth_status);
             consume_capture_if_requested(queue, nullptr, sc, d.back_buffer, reshade::api::resource_usage::present, frame_idx, depth_res, depth_status);
             g_tel_exec_path.store(static_cast<int>(ViewfinderExecPath::Present), std::memory_order_relaxed);
             g_done_this_frame = true;
@@ -891,7 +920,8 @@ void on_viewfinder_present(reshade::api::command_queue *queue, reshade::api::swa
     if (!will_run_effects) {
         poll_hotkey_once_this_frame_locked(g_runtime);
         DepthCaptureStatus depth_status = DepthCaptureStatus::Off;
-        const reshade::api::resource depth_res = prepare_depth_copy(g_runtime, queue, nullptr, sc, d.back_buffer, false, false, depth_status);
+        reshade::api::effect_runtime *depth_rt = is_primary_sc ? g_runtime : nullptr;
+        const reshade::api::resource depth_res = prepare_depth_copy(depth_rt, queue, nullptr, sc, d.back_buffer, false, false, depth_status);
         consume_capture_if_requested(queue, nullptr, sc, d.back_buffer, reshade::api::resource_usage::present, frame_idx, depth_res, depth_status);
         if (!run_pass_outside_effects_locked(queue, sc, d.back_buffer, d)) {
             g_tel_active.store(false, std::memory_order_relaxed);
@@ -931,7 +961,16 @@ void on_viewfinder_finish_effects(
         return;
     }
     std::lock_guard<std::mutex> lock(g_vf_mutex);
-    if (runtime != g_runtime || g_done_this_frame || g_runtime_sc == nullptr) {
+    if (runtime != g_runtime || g_done_this_frame || g_runtime_sc == nullptr ||
+        runtime->get_device() == nullptr || runtime->get_device() != g_runtime_sc->get_device()) {
+        return;
+    }
+
+    reshade::api::command_queue *queue = runtime->get_command_queue();
+    reshade::api::command_list *imm_cmd = (queue != nullptr) ? queue->get_immediate_command_list() : nullptr;
+    if (imm_cmd == nullptr || cmd != imm_cmd) {
+        // Defer captures and viewfinder passes from external non-immediate command lists to reshade_overlay
+        // so fence signaling on queue always covers the submitted capture copy.
         return;
     }
 
@@ -948,9 +987,9 @@ void on_viewfinder_finish_effects(
 
     DepthCaptureStatus depth_status = DepthCaptureStatus::Off;
     const reshade::api::resource depth_res = prepare_depth_copy(
-        runtime, runtime->get_command_queue(), cmd, g_runtime_sc, back_buffer, true, g_effects_began_frame == g_frame_index, depth_status);
+        runtime, queue, cmd, g_runtime_sc, back_buffer, true, g_effects_began_frame == g_frame_index, depth_status);
     consume_capture_if_requested(
-        runtime->get_command_queue(),
+        queue,
         cmd,
         g_runtime_sc,
         back_buffer,
@@ -961,7 +1000,7 @@ void on_viewfinder_finish_effects(
 
     bool drew_viewfinder = false;
     if (d.run_hdr_vf || d.run_sdr_repair) {
-        if (ensure_gpu_locked(runtime->get_device(), runtime->get_command_queue(), g_runtime_sc, back_buffer)) {
+        if (ensure_gpu_locked(runtime->get_device(), queue, g_runtime_sc, back_buffer)) {
             const reshade::api::pipeline pipe = d.run_hdr_vf
                 ? (d.is_scrgb ? g_gpu.pipe_scrgb : g_gpu.pipe_hdr10)
                 : g_gpu.pipe_sdr_repair;
@@ -1006,6 +1045,7 @@ void on_viewfinder_overlay(reshade::api::effect_runtime *runtime) {
     }
     std::lock_guard<std::mutex> lock(g_vf_mutex);
     if (runtime != g_runtime || g_done_this_frame || g_runtime_sc == nullptr ||
+        runtime->get_device() == nullptr || runtime->get_device() != g_runtime_sc->get_device() ||
         g_runtime_sc->get_back_buffer_count() == 0) {
         return;
     }
